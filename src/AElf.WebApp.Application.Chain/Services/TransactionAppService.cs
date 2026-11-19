@@ -92,7 +92,8 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "{ErrorMessage}", e.Message); //for debug
+            Logger.LogError("RpcRequestParsingFailed Phase={Phase} ExceptionType={ExceptionType}",
+                "transaction_decoding", e.GetType().FullName);
             throw new UserFriendlyException(Error.Message[Error.InvalidParams],
                 Error.InvalidParams.ToString());
         }
@@ -100,6 +101,8 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         if (!transaction.VerifySignature())
             throw new UserFriendlyException(Error.Message[Error.InvalidSignature],
                 Error.InvalidSignature.ToString());
+
+        RejectBlockedTransactions(new[] { transaction }, "executeTransaction", "before_read_only_execution");
 
         try
         {
@@ -126,7 +129,8 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "{ErrorMessage}", e.Message); //for debug
+            Logger.LogError("RpcRequestParsingFailed Phase={Phase} ExceptionType={ExceptionType}",
+                "transaction_decoding", e.GetType().FullName);
             throw new UserFriendlyException(Error.Message[Error.InvalidParams],
                 Error.InvalidParams.ToString());
         }
@@ -134,6 +138,8 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         if (!transaction.VerifySignature())
             throw new UserFriendlyException(Error.Message[Error.InvalidSignature],
                 Error.InvalidSignature.ToString());
+
+        RejectBlockedTransactions(new[] { transaction }, "executeRawTransaction", "before_read_only_execution");
 
         try
         {
@@ -204,7 +210,7 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
     {
         var transaction = Transaction.Parser.ParseFrom(ByteArrayHelper.HexStringToByteArray(input.Transaction));
         transaction.Signature = ByteString.CopyFrom(ByteArrayHelper.HexStringToByteArray(input.Signature));
-        var txIds = await PublishTransactionsAsync(new[] { transaction.ToByteArray().ToHex() });
+        var txIds = await PublishTransactionsAsync(new[] { transaction.ToByteArray().ToHex() }, "sendRawTransaction");
 
         var output = new SendRawTransactionOutput
         {
@@ -236,7 +242,7 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
     /// <returns></returns>
     public async Task<SendTransactionOutput> SendTransactionAsync(SendTransactionInput input)
     {
-        var txIds = await PublishTransactionsAsync(new[] { input.RawTransaction });
+        var txIds = await PublishTransactionsAsync(new[] { input.RawTransaction }, "sendTransaction");
         return new SendTransactionOutput
         {
             TransactionId = txIds[0]
@@ -253,19 +259,25 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
                 Error.InvalidTransaction.ToString());
         }
 
+        var chain = await _blockchainService.GetChainAsync();
+        var currentChainTransactions = multiTransaction.Transactions
+            .Select((entry, index) => new { entry.ChainId, entry.Transaction, BatchIndex = index })
+            .Where(entry => entry.ChainId == chain.Id).ToList();
+        RejectBlockedTransactions(currentChainTransactions.Select(entry => entry.Transaction).ToArray(),
+            "sendMultiTransaction", "before_submission_descriptors",
+            currentChainTransactions.Select(entry => entry.BatchIndex).ToArray());
+
         CryptoHelper.RecoverPublicKey(multiTransaction.Signature.ToByteArray(), multiTransaction.GetHash().ToByteArray(), out var pubkey);
-        
+
         if (!await IsGatewayAddress(Address.FromPublicKey(pubkey)))
         {
             throw new UserFriendlyException(Error.Message[Error.InvalidGatewaySignature],
                 Error.InvalidGatewaySignature.ToString());
         }
 
-        var chain = await _blockchainService.GetChainAsync();
-        var txListOfCurrentChain = multiTransaction.Transactions
-            .Where(t => t.ChainId == chain.Id)
-            .Select(t => t.Transaction.ToByteArray().ToHex()).ToArray();
-        var txIds = await PublishTransactionsAsync(txListOfCurrentChain);
+        var txListOfCurrentChain = currentChainTransactions
+            .Select(entry => entry.Transaction.ToByteArray().ToHex()).ToArray();
+        var txIds = await PublishTransactionsAsync(txListOfCurrentChain, "sendMultiTransaction");
 
         return new SendMultiTransactionOutput
         {
@@ -307,7 +319,7 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
     /// <returns></returns>
     public async Task<string[]> SendTransactionsAsync(SendTransactionsInput input)
     {
-        var txIds = await PublishTransactionsAsync(input.RawTransactions.Split(","));
+        var txIds = await PublishTransactionsAsync(input.RawTransactions.Split(","), "sendTransactions");
 
         return txIds;
     }
@@ -323,10 +335,13 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         }
         catch (Exception e)
         {
-            Logger.LogError(e, "{ErrorMessage}", e.Message); //for debug
+            Logger.LogError("RpcRequestParsingFailed Phase={Phase} ExceptionType={ExceptionType}",
+                "transaction_decoding", e.GetType().FullName);
             throw new UserFriendlyException(Error.Message[Error.InvalidParams],
                 Error.InvalidParams.ToString());
         }
+
+        RejectBlockedTransactions(new[] { transaction }, "calculateTransactionFee", "before_fee_estimation");
 
         try
         {
@@ -394,10 +409,12 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         return fee;
     }
 
-    private async Task<string[]> PublishTransactionsAsync(string[] rawTransactions)
+    private async Task<string[]> PublishTransactionsAsync(string[] rawTransactions, string endpoint)
     {
         var txIds = new string[rawTransactions.Length];
         var transactions = new List<Transaction>();
+        var transactionIndices = new List<int>();
+        var invalidTransaction = false;
         for (var i = 0; i < rawTransactions.Length; i++)
         {
             Transaction transaction;
@@ -408,14 +425,26 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
             }
             catch
             {
-                throw new UserFriendlyException(Error.Message[Error.InvalidTransaction],
-                    Error.InvalidTransaction.ToString());
+                invalidTransaction = true;
+                continue;
             }
 
             if (!IsValidMessage(transaction))
-                throw new UserFriendlyException(Error.Message[Error.InvalidTransaction],
-                    Error.InvalidTransaction.ToString());
+            {
+                invalidTransaction = true;
+            }
 
+            transactions.Add(transaction);
+            transactionIndices.Add(i);
+        }
+
+        RejectBlockedTransactions(transactions, endpoint, "before_submission_descriptors", transactionIndices);
+        if (invalidTransaction)
+            throw new UserFriendlyException(Error.Message[Error.InvalidTransaction], Error.InvalidTransaction.ToString());
+
+        for (var i = 0; i < transactions.Count; i++)
+        {
+            var transaction = transactions[i];
             var contractMethodDescriptor =
                 await GetContractMethodDescriptorAsync(transaction.To, transaction.MethodName);
             if (contractMethodDescriptor == null)
@@ -431,7 +460,6 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
                 throw new UserFriendlyException(Error.Message[Error.InvalidSignature],
                     Error.InvalidSignature.ToString());
 
-            transactions.Add(transaction);
             txIds[i] = transaction.GetHash().ToHex();
         }
 
@@ -444,6 +472,40 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         });
 
         return txIds;
+    }
+
+    private void RejectBlockedTransactions(IReadOnlyList<Transaction> transactions, string endpoint,
+        string phase, IReadOnlyList<int> batchIndices = null)
+    {
+        var requestId = Guid.NewGuid().ToString("N");
+        var rejected = false;
+        for (var i = 0; i < transactions.Count; i++)
+        {
+            var transaction = transactions[i];
+            if (!SyntheticTransactionExecutionProvider.IsBlockedContract(transaction?.To))
+                continue;
+
+            rejected = true;
+            Logger.LogWarning(
+                "RpcRequestRejected Reason={Reason} Endpoint={Endpoint} RequestId={RequestId} " +
+                "TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method} " +
+                "Phase={Phase} Result={Result} BatchIndex={BatchIndex} EstimatorEntered={EstimatorEntered}",
+                "blocked_contract_address", endpoint, requestId,
+                transaction.VerifyFields() ? transaction.GetHash().ToHex() : null,
+                transaction.To.ToBase58(), BoundedMethodName(transaction.MethodName), phase, "rejected",
+                batchIndices == null ? i : batchIndices[i],
+                endpoint == "calculateTransactionFee" ? (bool?)false : null);
+        }
+
+        if (rejected)
+            throw new UserFriendlyException(Error.Message[Error.InvalidTransaction], Error.InvalidTransaction.ToString());
+    }
+
+    private static string BoundedMethodName(string method)
+    {
+        if (method == null) return null;
+        var bounded = method.Length > 128 ? method.Substring(0, 128) : method;
+        return bounded.Replace('\r', ' ').Replace('\n', ' ');
     }
 
     private async Task<MethodDescriptor> GetContractMethodDescriptorAsync(Address contractAddress,

@@ -13,9 +13,13 @@ public class SyntheticTransactionExecutionProvider : ISyntheticTransactionExecut
     private static readonly Address BypassedContractAddress =
         Address.FromBase58("tHjyUJyDGoipsHXDV4WsV7KT8mwqZus4CxTb2Vb2G7VePef7g");
 
+    // State keys and Base58 addresses use Value. Protobuf unknown fields must not bypass this rule.
+    // The RPC boundary and consensus execution share this complete 32-byte address comparison.
+    public static bool IsBlockedContract(Address address) => address?.Value == BypassedContractAddress.Value;
+
     public bool TryApply(Transaction transaction, TransactionTrace trace)
     {
-        if (transaction?.To != BypassedContractAddress)
+        if (!IsBlockedContract(transaction?.To))
             return false;
 
         trace.ExecutionStatus = ExecutionStatus.Executed;

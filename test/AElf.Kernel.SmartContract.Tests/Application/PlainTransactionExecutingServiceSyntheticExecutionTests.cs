@@ -21,9 +21,18 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
     private static readonly Address BypassedContractAddress =
         Address.FromBase58("tHjyUJyDGoipsHXDV4WsV7KT8mwqZus4CxTb2Vb2G7VePef7g");
 
-    [Fact]
-    public async Task ExecuteAsync_BypassedContract_Should_Mine_Without_Applying_Contract()
+    [Theory]
+    [InlineData("Get", false)]
+    [InlineData("OtherMethod", false)]
+    [InlineData("MissingMethod", false)]
+    [InlineData("OtherMethod", true)]
+    public async Task ExecuteAsync_BypassedContract_Should_Mine_Without_Applying_Contract(string method, bool unknownFields)
     {
+        var target = unknownFields
+            ? Address.Parser.ParseFrom(Google.Protobuf.MessageExtensions.ToByteArray(BypassedContractAddress)
+                .Concat(new byte[] { 0x10, 0x01 }).ToArray())
+            : BypassedContractAddress;
+        target.ToBase58().ShouldBe(BypassedContractAddress.ToBase58());
         var executive = CreateExecutive();
         executive.Setup(e => e.ApplyAsync(It.IsAny<ITransactionContext>()))
             .ThrowsAsync(new ShouldAssertException("Bypassed contract execution should not call ApplyAsync."));
@@ -36,7 +45,7 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
             BlockHeader = CreateBlockHeader(),
             Transactions = new[]
             {
-                CreateTransaction(BypassedContractAddress)
+                CreateTransaction(target, method)
             }
         }, CancellationToken.None);
 
@@ -47,7 +56,7 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         returnSet.StateDeletes.ShouldBeEmpty();
         returnSet.Bloom.ShouldBe(ByteString.Empty);
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
-        CountSyntheticExecutionLogs(logger, LogLevel.Debug).ShouldBe(1);
+        CountSyntheticExecutionLogs(logger, LogLevel.Information).ShouldBe(1);
         CountSyntheticExecutionLogs(logger, LogLevel.Warning).ShouldBe(0);
     }
 
@@ -73,9 +82,78 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Once);
     }
 
-    private static PlainTransactionExecutingService CreateService(IExecutive executive)
+    [Fact]
+    public async Task Inline_Transaction_To_Blocked_Address_Should_Not_Apply_Target()
     {
+        var executive = CreateExecutive();
+        var outer = CreateTransaction(SampleAddress.AddressList[1]);
+        executive.Setup(e => e.ApplyAsync(It.IsAny<ITransactionContext>()))
+            .Callback<ITransactionContext>(context =>
+            {
+                context.Transaction.To.ShouldBe(outer.To);
+                context.Trace.ExecutionStatus = ExecutionStatus.Executed;
+                context.Trace.InlineTransactions.Add(CreateTransaction(BypassedContractAddress, "OtherMethod"));
+            }).Returns(Task.CompletedTask);
         var executiveService = new Mock<ISmartContractExecutiveService>();
+        var service = CreateService(executive.Object, executiveService: executiveService);
+        var logger = new Mock<ILogger<PlainTransactionExecutingService>>();
+        service.Logger = logger.Object;
+        var result = await service.ExecuteAsync(new TransactionExecutingDto
+        {
+            BlockHeader = CreateBlockHeader(), Transactions = new[] { outer }
+        }, CancellationToken.None);
+        result.Single().Status.ShouldBe(TransactionResultStatus.Mined);
+        executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Once);
+        executiveService.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), BypassedContractAddress), Times.Once);
+        CountSyntheticExecutionLogs(logger, LogLevel.Information).ShouldBe(1);
+        var skipped = logger.Invocations.Single(i => i.Method.Name == nameof(ILogger.Log) &&
+            i.Arguments[2].ToString().Contains("ContractExecutionSkipped"));
+        var fields = ((IEnumerable<KeyValuePair<string, object>>)skipped.Arguments[2]).ToDictionary(p => p.Key, p => p.Value);
+        fields["Depth"].ShouldBe(1);
+        fields["OriginTransactionId"].ShouldBe(outer.GetHash().ToHex());
+        fields["ExecutiveAcquired"].ShouldBe(true);
+    }
+
+    [Fact]
+    public async Task PreExecution_Plugin_And_Executive_Order_Should_Be_Preserved()
+    {
+        var executive = CreateExecutive();
+        var outer = CreateTransaction(SampleAddress.AddressList[1]);
+        var stages = new List<string>();
+        executive.Setup(e => e.ApplyAsync(It.IsAny<ITransactionContext>()))
+            .Callback<ITransactionContext>(context =>
+            {
+                context.Transaction.To.ShouldBe(outer.To);
+                stages.Add("apply_outer");
+                context.Trace.ExecutionStatus = ExecutionStatus.Executed;
+            }).Returns(Task.CompletedTask);
+        var plugin = new Mock<IPreExecutionPlugin>();
+        plugin.Setup(p => p.GetPreTransactionsAsync(It.IsAny<IReadOnlyList<ContractServiceDescriptor>>(), It.IsAny<ITransactionContext>()))
+            .Returns<IReadOnlyList<ContractServiceDescriptor>, ITransactionContext>((_, context) =>
+            {
+                stages.Add(context.Transaction.To == BypassedContractAddress ? "pre_blocked" : "pre_outer");
+                return Task.FromResult<IEnumerable<Transaction>>(context.Transaction.To == outer.To
+                    ? new[] { CreateTransaction(BypassedContractAddress, "OtherMethod") }
+                    : Array.Empty<Transaction>());
+            });
+        var executiveService = new Mock<ISmartContractExecutiveService>();
+        var service = CreateService(executive.Object, new[] { plugin.Object }, executiveService);
+        executiveService.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
+            .Callback<IChainContext, Address>((_, address) => stages.Add(address == BypassedContractAddress ? "get_blocked" : "get_outer"))
+            .ReturnsAsync(executive.Object);
+        var result = await service.ExecuteAsync(new TransactionExecutingDto
+        {
+            BlockHeader = CreateBlockHeader(), Transactions = new[] { outer }
+        }, CancellationToken.None);
+        result.Single().Status.ShouldBe(TransactionResultStatus.Mined);
+        stages.ShouldBe(new[] { "get_outer", "pre_outer", "get_blocked", "pre_blocked", "apply_outer" });
+        executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Once);
+        executiveService.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), BypassedContractAddress, executive.Object), Times.Once);
+    }
+
+    private static PlainTransactionExecutingService CreateService(IExecutive executive, IEnumerable<IPreExecutionPlugin> prePlugins = null, Mock<ISmartContractExecutiveService> executiveService = null)
+    {
+        executiveService ??= new Mock<ISmartContractExecutiveService>();
         executiveService.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
             .ReturnsAsync(executive);
         executiveService.Setup(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(), executive))
@@ -96,7 +174,7 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         return new PlainTransactionExecutingService(
             executiveService.Object,
             new List<IPostExecutionPlugin>(),
-            new List<IPreExecutionPlugin>(),
+            prePlugins ?? new List<IPreExecutionPlugin>(),
             new TransactionContextFactory(thresholdProvider.Object),
             featureDisableService.Object,
             ResolveSyntheticTransactionExecutionProvider());
@@ -127,13 +205,13 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         };
     }
 
-    private static Transaction CreateTransaction(Address to)
+    private static Transaction CreateTransaction(Address to, string method = "Get")
     {
         return new Transaction
         {
             From = SampleAddress.AddressList[0],
             To = to,
-            MethodName = "Get",
+            MethodName = method,
             Params = ByteString.Empty
         };
     }
@@ -144,6 +222,6 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         return logger.Invocations.Count(invocation =>
             invocation.Method.Name == nameof(ILogger.Log) &&
             (LogLevel)invocation.Arguments[0] == logLevel &&
-            invocation.Arguments[2].ToString().Contains("synthetically mined"));
+            invocation.Arguments[2].ToString().Contains("ContractExecutionSkipped"));
     }
 }

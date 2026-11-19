@@ -33,8 +33,16 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         var transactionContext = _transactionContextFactory.Create(transaction, chainContext, currentBlockTime);
         if (_syntheticTransactionExecutionProvider.TryApply(transaction, transactionContext.Trace))
         {
-            Logger.LogDebug("Read-only transaction {TransactionId} to contract {ContractAddress} was synthetically executed.",
-                transactionContext.Trace.TransactionId, transaction.To);
+            Logger.LogInformation(
+                "ContractExecutionSkipped Reason={Reason} Phase={Phase} Result={Result} " +
+                "TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method} " +
+                "ExecutiveAcquired={ExecutiveAcquired} Depth={Depth} OriginTransactionId={OriginTransactionId} " +
+                "BlockHeight={BlockHeight} PreviousBlockHash={PreviousBlockHash}",
+                "blocked_contract_address", "read_only_execution", "synthetic_success",
+                transactionContext.Trace.TransactionId.ToHex(), transaction.To.ToBase58(),
+                BoundedMethodName(transaction.MethodName), false, transactionContext.CallDepth,
+                transactionContext.OriginTransactionId?.ToHex(), transactionContext.BlockHeight,
+                chainContext.BlockHash?.ToHex());
             return transactionContext.Trace;
         }
         var executive = await _smartContractExecutiveService.GetExecutiveAsync(
@@ -50,6 +58,13 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         }
 
         return transactionContext.Trace;
+    }
+
+    private static string BoundedMethodName(string method)
+    {
+        if (method == null) return null;
+        var bounded = method.Length > 128 ? method.Substring(0, 128) : method;
+        return bounded.Replace('\r', ' ').Replace('\n', ' ');
     }
 
     public async Task<byte[]> GetFileDescriptorSetAsync(IChainContext chainContext, Address address)
