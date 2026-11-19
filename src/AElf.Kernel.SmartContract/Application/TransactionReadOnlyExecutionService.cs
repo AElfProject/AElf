@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using AElf.Kernel.SmartContract.Infrastructure;
 using AElf.Types;
@@ -31,6 +33,16 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         Timestamp currentBlockTime)
     {
         var transactionContext = _transactionContextFactory.Create(transaction, chainContext, currentBlockTime);
+        using var executionScope = Logger.BeginScope(new Dictionary<string, object>
+        {
+            ["TransactionId"] = transaction.GetHash().ToHex(),
+            ["ContractAddress"] = transaction.To?.Value.Length == AElfConstants.AddressHashLength
+                ? transaction.To.ToBase58() : null,
+            ["Method"] = BoundedMethodName(transaction.MethodName),
+            ["ExecutionSource"] = "read_only_execution",
+            ["ExecutionBlockHeight"] = transactionContext.BlockHeight,
+            ["PreviousBlockHash"] = chainContext.BlockHash?.ToHex()
+        });
         if (_syntheticTransactionExecutionProvider.TryApply(transaction, transactionContext.Trace))
         {
             Logger.LogInformation(
@@ -67,43 +79,50 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         return bounded.Replace('\r', ' ').Replace('\n', ' ');
     }
 
-    public async Task<byte[]> GetFileDescriptorSetAsync(IChainContext chainContext, Address address)
+    public Task<byte[]> GetFileDescriptorSetAsync(IChainContext chainContext, Address address)
     {
-        IExecutive executive = null;
-
-        byte[] output;
-        try
-        {
-            executive = await _smartContractExecutiveService.GetExecutiveAsync(
-                chainContext, address);
-            output = executive.GetFileDescriptorSet();
-        }
-        finally
-        {
-            if (executive != null)
-                await _smartContractExecutiveService.PutExecutiveAsync(chainContext, address, executive);
-        }
-
-        return output;
+        return QueryExecutiveAsync(chainContext, address, "file_descriptor_set", e => e.GetFileDescriptorSet());
     }
 
     public async Task<IEnumerable<FileDescriptor>> GetFileDescriptorsAsync(IChainContext chainContext, Address address)
     {
-        IExecutive executive = null;
+        return await QueryExecutiveAsync(chainContext, address, "file_descriptors",
+            e => e.GetFileDescriptors().ToArray());
+    }
 
-        IEnumerable<FileDescriptor> output;
+    private async Task<T> QueryExecutiveAsync<T>(IChainContext chainContext, Address address, string query,
+        Func<IExecutive, T> read)
+    {
+        var contractAddress = address?.Value.Length == AElfConstants.AddressHashLength ? address.ToBase58() : null;
+        IExecutive executive = null;
+        T output;
         try
         {
-            executive = await _smartContractExecutiveService.GetExecutiveAsync(
-                chainContext, address);
-            output = executive.GetFileDescriptors();
+            try
+            {
+                executive = await _smartContractExecutiveService.GetExecutiveAsync(chainContext, address);
+                output = read(executive);
+            }
+            finally
+            {
+                if (executive != null)
+                    await _smartContractExecutiveService.PutExecutiveAsync(chainContext, address, executive);
+            }
         }
-        finally
+        catch (Exception exception)
         {
-            if (executive != null)
-                await _smartContractExecutiveService.PutExecutiveAsync(chainContext, address, executive);
+            Logger.LogError(
+                "ContractQueryHandled Query={Query} QueryMethod={QueryMethod} Result={Result} ExecutiveAcquired={ExecutiveAcquired} TargetMethodInvoked={TargetMethodInvoked} ContractAddress={ContractAddress} SnapshotBlockHeight={SnapshotBlockHeight} SnapshotBlockHash={SnapshotBlockHash} ErrorType={ErrorType}",
+                query, "executive_path", "failed", executive != null, false, contractAddress,
+                chainContext?.BlockHeight, chainContext?.BlockHash?.ToHex(), exception.GetType().Name);
+            throw;
         }
 
+        // Acquisition may initialize a new executive or reuse one. This path does not call ApplyAsync.
+        Logger.LogInformation(
+            "ContractQueryHandled Query={Query} QueryMethod={QueryMethod} Result={Result} ExecutiveAcquired={ExecutiveAcquired} TargetMethodInvoked={TargetMethodInvoked} ContractAddress={ContractAddress} SnapshotBlockHeight={SnapshotBlockHeight} SnapshotBlockHash={SnapshotBlockHash}",
+            query, "executive_path", "returned", executive != null, false, contractAddress,
+            chainContext?.BlockHeight, chainContext?.BlockHash?.ToHex());
         return output;
     }
 

@@ -4,7 +4,9 @@ using AElf.Kernel;
 using AElf.Kernel.Blockchain.Application;
 using AElf.Kernel.SmartContract.Application;
 using AElf.Types;
+using AElf.WebApp.Application.Chain.Infrastructure;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Volo.Abp;
 using Volo.Abp.Application.Services;
 
@@ -17,14 +19,15 @@ public interface IContractFileDescriptorSetAppService
 
 public class ContractFileDescriptorSetAppService : ApplicationService, IContractFileDescriptorSetAppService
 {
-    private static IBlockchainService _blockchainService;
-    private static ITransactionReadOnlyExecutionService _transactionReadOnlyExecutionService;
+    private readonly IBlockchainService _blockchainService;
+    private readonly ITransactionReadOnlyExecutionService _transactionReadOnlyExecutionService;
 
     public ContractFileDescriptorSetAppService(IBlockchainService blockchainService,
         ITransactionReadOnlyExecutionService transactionReadOnlyExecutionService)
     {
         _blockchainService = blockchainService;
         _transactionReadOnlyExecutionService = transactionReadOnlyExecutionService;
+        Logger = NullLogger<ContractFileDescriptorSetAppService>.Instance;
     }
 
     public ILogger<ContractFileDescriptorSetAppService> Logger { get; set; }
@@ -36,14 +39,23 @@ public class ContractFileDescriptorSetAppService : ApplicationService, IContract
     /// <returns></returns>
     public async Task<byte[]> GetContractFileDescriptorSetAsync(string address)
     {
+        using var scope = new RpcRequestLogScope(Logger, "contractFileDescriptorSet", _blockchainService.GetChainId());
+        Address contractAddress = null;
         try
         {
-            var result = await GetFileDescriptorSetAsync(Address.FromBase58(address));
+            contractAddress = Address.FromBase58(address);
+            var result = await GetFileDescriptorSetAsync(contractAddress);
+            Logger.LogInformation(
+                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} ContractAddress={ContractAddress} TargetMethodInvoked={TargetMethodInvoked}",
+                "executive_path", "descriptor_returned", contractAddress.ToBase58(), false);
             return result;
         }
         catch (Exception e)
         {
-            Logger.LogWarning(e, "Error during GetContractFileDescriptorSetAsync");
+            Logger.LogError(
+                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} ContractAddress={ContractAddress} ErrorType={ErrorType}",
+                contractAddress == null ? "address_decoding" : "executive_path", "failed",
+                contractAddress?.ToBase58(), e.GetType().Name);
             throw new UserFriendlyException(Error.Message[Error.NotFound], Error.NotFound.ToString());
         }
     }

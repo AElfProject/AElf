@@ -40,9 +40,10 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         var service = CreateService(executive.Object);
         var logger = new Mock<ILogger<PlainTransactionExecutingService>>();
         service.Logger = logger.Object;
+        var blockHeader = CreateBlockHeader();
         var returnSets = await service.ExecuteAsync(new TransactionExecutingDto
         {
-            BlockHeader = CreateBlockHeader(),
+            BlockHeader = blockHeader,
             Transactions = new[]
             {
                 CreateTransaction(target, method)
@@ -58,6 +59,9 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         CountSyntheticExecutionLogs(logger, LogLevel.Information).ShouldBe(1);
         CountSyntheticExecutionLogs(logger, LogLevel.Warning).ShouldBe(0);
+        logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.BeginScope) &&
+            ((IEnumerable<KeyValuePair<string, object>>)i.Arguments[0]).Any(p =>
+                p.Key == "ExecutionBlockHash" && Equals(p.Value, blockHeader.GetHash().ToHex())));
     }
 
     [Fact]
@@ -112,6 +116,9 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         fields["Depth"].ShouldBe(1);
         fields["OriginTransactionId"].ShouldBe(outer.GetHash().ToHex());
         fields["ExecutiveAcquired"].ShouldBe(true);
+        logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.BeginScope) &&
+            ((IEnumerable<KeyValuePair<string, object>>)i.Arguments[0]).Any(p =>
+                p.Key == "ParentTransactionId" && Equals(p.Value, outer.GetHash().ToHex())));
     }
 
     [Fact]
@@ -201,6 +208,11 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         {
             PreviousBlockHash = Hash.Empty,
             Height = 2,
+            ChainId = 123,
+            SignerPubkey = ByteString.CopyFrom(new byte[] { 1 }),
+            MerkleTreeRootOfTransactions = Hash.Empty,
+            MerkleTreeRootOfWorldState = Hash.Empty,
+            MerkleTreeRootOfTransactionStatus = Hash.Empty,
             Time = TimestampHelper.GetUtcNow()
         };
     }

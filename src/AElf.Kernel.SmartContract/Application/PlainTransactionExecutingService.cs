@@ -47,6 +47,19 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
     public async Task<List<ExecutionReturnSet>> ExecuteAsync(TransactionExecutingDto transactionExecutingDto,
         CancellationToken cancellationToken)
     {
+        using var blockScope = Logger.BeginScope(new Dictionary<string, object>
+        {
+            ["ExecutionSource"] = "plain_execution",
+            ["ExecutionBlockHeight"] = transactionExecutingDto.BlockHeader.Height,
+            ["ExecutionBlockHash"] = transactionExecutingDto.BlockHeader.VerifyFields()
+                ? transactionExecutingDto.BlockHeader.GetHash().ToHex() : null,
+            ["PreviousBlockHash"] = transactionExecutingDto.BlockHeader.PreviousBlockHash?.ToHex()
+        });
+        using var chainScope = transactionExecutingDto.BlockHeader.ChainId > 0
+            ? Logger.BeginScope(new Dictionary<string, object>
+            {
+                ["ChainId"] = transactionExecutingDto.BlockHeader.ChainId
+            }) : null;
         try
         {
             var groupStateCache = transactionExecutingDto.PartialBlockStateSet.ToTieredStateCache();
@@ -148,6 +161,15 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
 
         var txContext = CreateTransactionContext(singleTxExecutingDto);
         var trace = txContext.Trace;
+        using var transactionScope = Logger.BeginScope(new Dictionary<string, object>
+        {
+            ["TransactionId"] = trace.TransactionId.ToHex(),
+            ["ContractAddress"] = singleTxExecutingDto.Transaction.To?.Value.Length == AElfConstants.AddressHashLength
+                ? singleTxExecutingDto.Transaction.To.ToBase58() : null,
+            ["Method"] = BoundedMethodName(singleTxExecutingDto.Transaction.MethodName),
+            ["Depth"] = singleTxExecutingDto.Depth,
+            ["OriginTransactionId"] = singleTxExecutingDto.OriginTransactionId?.ToHex()
+        });
 
         var internalStateCache = new TieredStateCache(singleTxExecutingDto.ChainContext.StateCache);
         var internalChainContext =
@@ -252,6 +274,11 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
                 OriginTransactionId = originTransactionId
             };
 
+            using var parentScope = Logger.BeginScope(new Dictionary<string, object>
+            {
+                ["ParentTransactionId"] = trace.TransactionId.ToHex(),
+                ["ExecutionSource"] = "inline"
+            });
             var inlineTrace = await ExecuteOneAsync(singleTxExecutingDto, cancellationToken);
 
             if (inlineTrace == null)
@@ -291,6 +318,11 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
                     CurrentBlockTime = currentBlockTime,
                     OriginTransactionId = txContext.OriginTransactionId
                 };
+                using var parentScope = Logger.BeginScope(new Dictionary<string, object>
+                {
+                    ["ParentTransactionId"] = trace.TransactionId.ToHex(),
+                    ["ExecutionSource"] = "pre_plugin"
+                });
                 var preTrace = await ExecuteOneAsync(singleTxExecutingDto, cancellationToken);
                 if (preTrace == null)
                     return false;
@@ -356,6 +388,11 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
                     CurrentBlockTime = currentBlockTime,
                     OriginTransactionId = txContext.OriginTransactionId
                 };
+                using var parentScope = Logger.BeginScope(new Dictionary<string, object>
+                {
+                    ["ParentTransactionId"] = trace.TransactionId.ToHex(),
+                    ["ExecutionSource"] = "post_plugin"
+                });
                 var postTrace = await ExecuteOneAsync(singleTxExecutingDto, cancellationToken);
 
                 if (postTrace == null)

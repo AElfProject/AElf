@@ -73,6 +73,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
     /// <returns></returns>
     public async Task<TransactionResultDto> GetTransactionResultAsync(string transactionId)
     {
+        using var request = new RpcRequestLogScope(Logger, "transactionResult", _blockchainService.GetChainId());
         Hash transactionIdHash;
         try
         {
@@ -95,7 +96,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
 
         if (transactionResult.Status != TransactionResultStatus.NotExisted)
         {
-            await FormatTransactionParamsAsync(output.Transaction, transaction.Params);
+            await FormatTransactionParamsAsync(output.Transaction, transaction.Params, transactionIdHash);
             return output;
         }
 
@@ -129,6 +130,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
     /// <returns></returns>
     public async Task<TransactionResultDto> GetTransactionResultWithBVPAsync(string transactionId)
     {
+        using var request = new RpcRequestLogScope(Logger, "transactionResultWithBVP", _blockchainService.GetChainId());
         Hash transactionIdHash;
         try
         {
@@ -160,7 +162,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
 
         if (transactionResult.Status != TransactionResultStatus.NotExisted)
         {
-            await FormatTransactionParamsAsync(output.Transaction, transaction.Params);
+            await FormatTransactionParamsAsync(output.Transaction, transaction.Params, transactionIdHash);
             return output;
         }
 
@@ -200,6 +202,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
     public async Task<List<TransactionResultDto>> GetTransactionResultsAsync(string blockHash, int offset = 0,
         int limit = 10)
     {
+        using var request = new RpcRequestLogScope(Logger, "transactionResults", _blockchainService.GetChainId());
         if (offset < 0)
             throw new UserFriendlyException(Error.Message[Error.InvalidOffset], Error.InvalidOffset.ToString());
 
@@ -316,7 +319,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
         transactionResultDto.Transaction = _objectMapper.Map<Transaction, TransactionDto>(transaction);
         transactionResultDto.TransactionSize = transaction.CalculateSize();
 
-        await FormatTransactionParamsAsync(transactionResultDto.Transaction, transaction.Params);
+        await FormatTransactionParamsAsync(transactionResultDto.Transaction, transaction.Params, transactionId);
 
         return transactionResultDto;
     }
@@ -380,22 +383,39 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
             contractAddress, methodName, throwException);
     }
 
-    private async Task FormatTransactionParamsAsync(TransactionDto transaction, ByteString @params)
+    private async Task FormatTransactionParamsAsync(TransactionDto transaction, ByteString @params, Hash transactionId)
     {
+        var address = Address.FromBase58(transaction.To);
+        using var scope = Logger.BeginScope(new Dictionary<string, object>
+        {
+            ["TransactionId"] = transactionId.ToHex(),
+            ["ContractAddress"] = address.ToBase58(),
+            ["Method"] = RpcRequestLogScope.BoundedMethodName(transaction.MethodName)
+        });
         var methodDescriptor =
-            await GetContractMethodDescriptorAsync(Address.FromBase58(transaction.To), transaction.MethodName, false);
+            await GetContractMethodDescriptorAsync(address, transaction.MethodName, false);
 
         if (methodDescriptor == null)
+        {
+            Logger.LogInformation(
+                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} TargetMethodInvoked={TargetMethodInvoked}",
+                "executive_path", "descriptor_unavailable", false);
             return;
+        }
 
         try
         {
             var parameters = methodDescriptor.InputType.Parser.ParseFrom(@params);
-            transaction.Params = JsonFormatter.ToDiagnosticString(parameters);;
+            transaction.Params = JsonFormatter.ToDiagnosticString(parameters);
+            Logger.LogInformation(
+                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} TargetMethodInvoked={TargetMethodInvoked}",
+                "executive_path", "parameters_formatted", false);
         }
         catch (Exception exception)
         {
-            Logger.LogError(exception, "Failed to parse transaction params: {params}", transaction.Params);
+            Logger.LogError(
+                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} TargetMethodInvoked={TargetMethodInvoked} ErrorType={ErrorType}",
+                "executive_path", "parse_failed", false, exception.GetType().Name);
         }
     }
 }
