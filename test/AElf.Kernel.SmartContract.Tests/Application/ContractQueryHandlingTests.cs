@@ -14,6 +14,36 @@ namespace AElf.Kernel.SmartContract.Application;
 
 public class ContractQueryHandlingTests
 {
+    [Fact]
+    public async Task Descriptor_Query_Preserves_Deferred_Enumeration_And_Error_Timing()
+    {
+        var enumerated = false;
+        var failure = new InvalidOperationException("deferred descriptor failure");
+        IEnumerable<FileDescriptor> Descriptors()
+        {
+            enumerated = true;
+            yield return Transaction.Descriptor.File;
+            throw failure;
+        }
+
+        var executive = new Mock<IExecutive>(MockBehavior.Strict);
+        executive.Setup(e => e.GetFileDescriptors()).Returns(Descriptors());
+        var executives = new Mock<ISmartContractExecutiveService>();
+        executives.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
+            .ReturnsAsync(executive.Object);
+        executives.Setup(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(), executive.Object))
+            .Returns(Task.CompletedTask);
+        var service = new TransactionReadOnlyExecutionService(executives.Object,
+            Mock.Of<ITransactionContextFactory>(), new SyntheticTransactionExecutionProvider());
+
+        var descriptors = await service.GetFileDescriptorsAsync(new ChainContext(), SampleAddress.AddressList[0]);
+        enumerated.ShouldBeFalse();
+        executives.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(), executive.Object), Times.Once);
+        Should.Throw<InvalidOperationException>(() => descriptors.ToArray()).ShouldBeSameAs(failure);
+        enumerated.ShouldBeTrue();
+        executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]
@@ -47,17 +77,15 @@ public class ContractQueryHandlingTests
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         executiveService.Verify(s => s.GetExecutiveAsync(chain, address), Times.Exactly(2));
         executiveService.Verify(s => s.PutExecutiveAsync(chain, address, executive.Object), Times.Exactly(2));
-        var logs = logger.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log))
-            .Select(i => i.Arguments[2].ToString()).ToList();
-        logs.Count(l => l.Contains("ContractQueryHandled") && l.Contains("through executive") &&
-            l.Contains("no transaction method invoked")).ShouldBe(2);
-        logs.ShouldAllBe(l => !l.Contains("read_static_metadata"));
+        var logs = logger.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log)).ToList();
+        logs.Count(l => (LogLevel)l.Arguments[0] == LogLevel.Information &&
+            l.Arguments[2].ToString().Contains("through executive")).ShouldBe(2);
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Failed_Executive_Acquisition_Preserves_Diagnostics_And_Original_Exception(bool invalidAddress)
+    public async Task Failed_Executive_Acquisition_Preserves_Original_Exception(bool invalidAddress)
     {
         var originalException = new InvalidOperationException("internal acquisition failure", new Exception("inner diagnostic"));
         var executiveService = new Mock<ISmartContractExecutiveService>();
@@ -71,10 +99,6 @@ public class ContractQueryHandlingTests
             new ChainContext { BlockHash = Hash.Empty, BlockHeight = 5 },
             invalidAddress ? new Address() : SampleAddress.AddressList[0]));
         exception.ShouldBeSameAs(originalException);
-        var logs = logger.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log)).ToList();
-        logs.ShouldContain(i => (LogLevel)i.Arguments[0] == LogLevel.Error &&
-            i.Arguments[2].ToString().Contains("failed to read"));
-        logs.ShouldAllBe(i => ReferenceEquals(i.Arguments[3], originalException));
         executiveService.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(),
             It.IsAny<IExecutive>()), Times.Never);
     }

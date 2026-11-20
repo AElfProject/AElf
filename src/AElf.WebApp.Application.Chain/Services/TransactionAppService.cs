@@ -92,11 +92,7 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         }
         catch (Exception e)
         {
-            // Malformed raw transaction/signature bytes are untrusted; parser text is not diagnostic node state.
-            if (e is FormatException or ArgumentException or InvalidProtocolBufferException)
-                Logger.LogError("Failed to decode RPC transaction. ExceptionType={ExceptionType}", e.GetType().FullName);
-            else
-                Logger.LogError(e, "Failed to decode RPC transaction");
+            Logger.LogError(e, "{ErrorMessage}", e.Message); //for debug
             throw new UserFriendlyException(Error.Message[Error.InvalidParams],
                 Error.InvalidParams.ToString());
         }
@@ -132,11 +128,7 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         }
         catch (Exception e)
         {
-            // Malformed raw transaction/signature bytes are untrusted; parser text is not diagnostic node state.
-            if (e is FormatException or ArgumentException or InvalidProtocolBufferException)
-                Logger.LogError("Failed to decode RPC transaction. ExceptionType={ExceptionType}", e.GetType().FullName);
-            else
-                Logger.LogError(e, "Failed to decode RPC transaction");
+            Logger.LogError(e, "{ErrorMessage}", e.Message); //for debug
             throw new UserFriendlyException(Error.Message[Error.InvalidParams],
                 Error.InvalidParams.ToString());
         }
@@ -341,11 +333,7 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         }
         catch (Exception e)
         {
-            // Malformed raw transaction/signature bytes are untrusted; parser text is not diagnostic node state.
-            if (e is FormatException or ArgumentException or InvalidProtocolBufferException)
-                Logger.LogError("Failed to decode RPC transaction. ExceptionType={ExceptionType}", e.GetType().FullName);
-            else
-                Logger.LogError(e, "Failed to decode RPC transaction");
+            Logger.LogError(e, "{ErrorMessage}", e.Message); //for debug
             throw new UserFriendlyException(Error.Message[Error.InvalidParams],
                 Error.InvalidParams.ToString());
         }
@@ -496,21 +484,14 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
             rejected = true;
             Logger.LogWarning(
                 "RpcRequestRejected: blocked contract at {Endpoint}. " +
-                "TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method} BatchIndex={BatchIndex}",
+                "TransactionId={TransactionId} ContractAddress={ContractAddress} BatchIndex={BatchIndex}",
                 endpoint, transaction.VerifyFields() ? transaction.GetHash().ToHex() : null,
-                transaction.To.ToBase58(), BoundedMethodName(transaction.MethodName),
+                transaction.To.ToBase58(),
                 batchIndices == null ? i : batchIndices[i]);
         }
 
         if (rejected)
             throw new UserFriendlyException(Error.Message[Error.InvalidTransaction], Error.InvalidTransaction.ToString());
-    }
-
-    private static string BoundedMethodName(string method)
-    {
-        if (method == null) return null;
-        var bounded = method.Length > 128 ? method.Substring(0, 128) : method;
-        return bounded.Replace('\r', ' ').Replace('\n', ' ');
     }
 
     private async Task<MethodDescriptor> GetContractMethodDescriptorAsync(Address contractAddress,

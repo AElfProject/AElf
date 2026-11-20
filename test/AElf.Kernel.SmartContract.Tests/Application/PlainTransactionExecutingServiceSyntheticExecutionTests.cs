@@ -110,11 +110,10 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         executiveService.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), BypassedContractAddress), Times.Once);
         CountSyntheticExecutionLogs(logger, LogLevel.Information).ShouldBe(1);
         var skipped = logger.Invocations.Single(i => i.Method.Name == nameof(ILogger.Log) &&
-            i.Arguments[2].ToString().Contains("ContractExecutionSkipped"));
+            i.Arguments[2].ToString().Contains("was synthetically mined."));
         var fields = ((IEnumerable<KeyValuePair<string, object>>)skipped.Arguments[2]).ToDictionary(p => p.Key, p => p.Value);
         fields["TransactionId"].ShouldBe(CreateTransaction(BypassedContractAddress, "OtherMethod").GetHash().ToHex());
         fields["ContractAddress"].ShouldBe(BypassedContractAddress.ToBase58());
-        fields["Method"].ShouldBe("OtherMethod");
         logger.Invocations.ShouldNotContain(i => i.Method.Name == nameof(ILogger.BeginScope));
     }
 
@@ -266,6 +265,6 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         return logger.Invocations.Count(invocation =>
             invocation.Method.Name == nameof(ILogger.Log) &&
             (LogLevel)invocation.Arguments[0] == logLevel &&
-            invocation.Arguments[2].ToString().Contains("ContractExecutionSkipped"));
+            invocation.Arguments[2].ToString().Contains("was synthetically mined."));
     }
 }

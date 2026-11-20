@@ -1,6 +1,4 @@
-using System;
 using System.Collections.Generic;
-using System.Linq;
 using System.Threading.Tasks;
 using AElf.Kernel.SmartContract.Infrastructure;
 using AElf.Types;
@@ -35,10 +33,8 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         var transactionContext = _transactionContextFactory.Create(transaction, chainContext, currentBlockTime);
         if (_syntheticTransactionExecutionProvider.TryApply(transaction, transactionContext.Trace))
         {
-            Logger.LogInformation(
-                "ContractExecutionSkipped: blocked contract. TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method}",
-                transactionContext.Trace.TransactionId.ToHex(), transaction.To.ToBase58(),
-                BoundedMethodName(transaction.MethodName));
+            Logger.LogInformation("Read-only transaction {TransactionId} to contract {ContractAddress} was synthetically executed.",
+                transactionContext.Trace.TransactionId.ToHex(), transaction.To.ToBase58());
             return transactionContext.Trace;
         }
         var executive = await _smartContractExecutiveService.GetExecutiveAsync(
@@ -56,55 +52,45 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         return transactionContext.Trace;
     }
 
-    private static string BoundedMethodName(string method)
+    public async Task<byte[]> GetFileDescriptorSetAsync(IChainContext chainContext, Address address)
     {
-        if (method == null) return null;
-        var bounded = method.Length > 128 ? method.Substring(0, 128) : method;
-        return bounded.Replace('\r', ' ').Replace('\n', ' ');
-    }
+        IExecutive executive = null;
 
-    public Task<byte[]> GetFileDescriptorSetAsync(IChainContext chainContext, Address address)
-    {
-        return QueryExecutiveAsync(chainContext, address, "file_descriptor_set", e => e.GetFileDescriptorSet());
+        byte[] output;
+        try
+        {
+            executive = await _smartContractExecutiveService.GetExecutiveAsync(
+                chainContext, address);
+            output = executive.GetFileDescriptorSet();
+        }
+        finally
+        {
+            if (executive != null)
+                await _smartContractExecutiveService.PutExecutiveAsync(chainContext, address, executive);
+        }
+
+        Logger.LogInformation("Read contract file descriptor set through executive.");
+        return output;
     }
 
     public async Task<IEnumerable<FileDescriptor>> GetFileDescriptorsAsync(IChainContext chainContext, Address address)
     {
-        return await QueryExecutiveAsync(chainContext, address, "file_descriptors",
-            e => e.GetFileDescriptors().ToArray());
-    }
-
-    private async Task<T> QueryExecutiveAsync<T>(IChainContext chainContext, Address address, string query,
-        Func<IExecutive, T> read)
-    {
-        var contractAddress = address?.Value.Length == AElfConstants.AddressHashLength ? address.ToBase58() : null;
         IExecutive executive = null;
-        T output;
+
+        IEnumerable<FileDescriptor> output;
         try
         {
-            try
-            {
-                executive = await _smartContractExecutiveService.GetExecutiveAsync(chainContext, address);
-                output = read(executive);
-            }
-            finally
-            {
-                if (executive != null)
-                    await _smartContractExecutiveService.PutExecutiveAsync(chainContext, address, executive);
-            }
+            executive = await _smartContractExecutiveService.GetExecutiveAsync(
+                chainContext, address);
+            output = executive.GetFileDescriptors();
         }
-        catch (Exception exception)
+        finally
         {
-            Logger.LogError(exception,
-                "ContractQueryHandled: failed to read {Query} through executive. ContractAddress={ContractAddress}",
-                query, contractAddress);
-            throw;
+            if (executive != null)
+                await _smartContractExecutiveService.PutExecutiveAsync(chainContext, address, executive);
         }
 
-        // Acquisition may initialize a new executive or reuse one. This path does not call ApplyAsync.
-        Logger.LogInformation(
-            "ContractQueryHandled: read {Query} through executive; no transaction method invoked. ContractAddress={ContractAddress}",
-            query, contractAddress);
+        Logger.LogInformation("Read contract file descriptors through executive.");
         return output;
     }
 

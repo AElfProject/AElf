@@ -87,6 +87,9 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
 
                 if (!TryUpdateStateCache(trace, groupStateCache))
                     break;
+#if DEBUG
+                if (!string.IsNullOrEmpty(trace.Error)) Logger.LogInformation("{Error}", trace.Error);
+#endif
                 var result = GetTransactionResult(trace, transactionExecutingDto.BlockHeader.Height);
 
                 var returnSet = GetReturnSet(trace, result);
@@ -100,13 +103,6 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
             Logger.LogError(e, "Failed while executing txs in block");
             throw;
         }
-    }
-
-    private static string BoundedMethodName(string method)
-    {
-        if (method == null) return null;
-        var bounded = method.Length > 128 ? method.Substring(0, 128) : method;
-        return bounded.Replace('\r', ' ').Replace('\n', ' ');
     }
 
     private static bool TryUpdateStateCache(TransactionTrace trace, TieredStateCache groupStateCache)
@@ -183,10 +179,8 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
             #endregion
 
             if (_syntheticTransactionExecutionProvider.TryApply(singleTxExecutingDto.Transaction, trace))
-                Logger.LogInformation(
-                    "ContractExecutionSkipped: blocked contract. TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method}",
-                    trace.TransactionId.ToHex(), singleTxExecutingDto.Transaction.To.ToBase58(),
-                    BoundedMethodName(singleTxExecutingDto.Transaction.MethodName));
+                Logger.LogInformation("Transaction {TransactionId} to contract {ContractAddress} was synthetically mined.",
+                    trace.TransactionId.ToHex(), singleTxExecutingDto.Transaction.To.ToBase58());
             else
                 await executive.ApplyAsync(txContext);
 
@@ -212,7 +206,7 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
         }
         catch (Exception ex)
         {
-            Logger.LogError(ex, "Transaction execution failed. TransactionId={TransactionId}", trace.TransactionId.ToHex());
+            Logger.LogError(ex, "Transaction execution failed");
             txContext.Trace.ExecutionStatus = ExecutionStatus.ContractError;
             txContext.Trace.Error += ex + "\n";
             throw;

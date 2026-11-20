@@ -95,7 +95,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
 
         if (transactionResult.Status != TransactionResultStatus.NotExisted)
         {
-            await FormatTransactionParamsAsync(output.Transaction, transaction.Params, transactionIdHash);
+            await FormatTransactionParamsAsync(output.Transaction, transaction.Params);
             return output;
         }
 
@@ -160,7 +160,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
 
         if (transactionResult.Status != TransactionResultStatus.NotExisted)
         {
-            await FormatTransactionParamsAsync(output.Transaction, transaction.Params, transactionIdHash);
+            await FormatTransactionParamsAsync(output.Transaction, transaction.Params);
             return output;
         }
 
@@ -316,7 +316,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
         transactionResultDto.Transaction = _objectMapper.Map<Transaction, TransactionDto>(transaction);
         transactionResultDto.TransactionSize = transaction.CalculateSize();
 
-        await FormatTransactionParamsAsync(transactionResultDto.Transaction, transaction.Params, transactionId);
+        await FormatTransactionParamsAsync(transactionResultDto.Transaction, transaction.Params);
 
         return transactionResultDto;
     }
@@ -380,45 +380,23 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
             contractAddress, methodName, throwException);
     }
 
-    private static string BoundedMethodName(string method)
+    private async Task FormatTransactionParamsAsync(TransactionDto transaction, ByteString @params)
     {
-        if (method == null) return null;
-        var bounded = method.Length > 128 ? method.Substring(0, 128) : method;
-        return bounded.Replace('\r', ' ').Replace('\n', ' ');
-    }
-
-    private async Task FormatTransactionParamsAsync(TransactionDto transaction, ByteString @params, Hash transactionId)
-    {
-        var address = Address.FromBase58(transaction.To);
         var methodDescriptor =
-            await GetContractMethodDescriptorAsync(address, transaction.MethodName, false);
+            await GetContractMethodDescriptorAsync(Address.FromBase58(transaction.To), transaction.MethodName, false);
 
         if (methodDescriptor == null)
-        {
-            Logger.LogInformation(
-                "ContractQueryHandled: descriptor unavailable for stored parameters. TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method}",
-                transactionId.ToHex(), address.ToBase58(), BoundedMethodName(transaction.MethodName));
             return;
-        }
 
         try
         {
             var parameters = methodDescriptor.InputType.Parser.ParseFrom(@params);
-            transaction.Params = JsonFormatter.ToDiagnosticString(parameters);
-            Logger.LogInformation(
-                "ContractQueryHandled: formatted stored parameters through executive descriptors. TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method}",
-                transactionId.ToHex(), address.ToBase58(), BoundedMethodName(transaction.MethodName));
+            transaction.Params = JsonFormatter.ToDiagnosticString(parameters);;
+            Logger.LogInformation("Formatted transaction parameters using contract descriptors.");
         }
         catch (Exception exception)
         {
-            // Protobuf decoding errors originate in stored transaction parameters; do not echo those bytes.
-            if (exception is InvalidProtocolBufferException)
-                Logger.LogError(
-                    "ContractQueryHandled: failed to parse stored parameters. TransactionId={TransactionId} ExceptionType={ExceptionType}",
-                    transactionId.ToHex(), exception.GetType().FullName);
-            else
-                Logger.LogError(exception, "ContractQueryHandled: failed to format stored parameters. TransactionId={TransactionId}",
-                    transactionId.ToHex());
+            Logger.LogError(exception, "Failed to parse transaction params");
         }
     }
 }

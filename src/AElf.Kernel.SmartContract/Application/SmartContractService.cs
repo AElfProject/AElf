@@ -74,37 +74,20 @@ public class SmartContractService : ISmartContractService, ITransientDependency
 
     private Task<string> GetVersion(SmartContractRegistration registration)
     {
-        var codeHash = HashHelper.ComputeFrom(registration.Code.ToByteArray()).ToHex();
-        try
-        {
-            // Preserve category validation, but never run submitted code to read its version.
-            CheckRunner(registration.Category);
-            using var stream = new MemoryStream(registration.Code.ToByteArray(), writable: false);
-            using var pe = new PEReader(stream);
-            if (!pe.HasMetadata)
-                throw new BadImageFormatException("Contract code has no managed metadata.");
-            var metadata = pe.GetMetadataReader();
-            if (!metadata.IsAssembly)
-                throw new BadImageFormatException("Contract code is not an assembly.");
-            var version = metadata.GetAssemblyDefinition().Version.ToString();
-            Logger.LogInformation(
-                "ContractVersionRead: read assembly version from static metadata. Category={Category} CodeHash={CodeHash} ContractVersion={ContractVersion}",
-                registration.Category, codeHash, version);
-            return Task.FromResult(version);
-        }
-        catch (Exception exception)
-        {
-            // Bad-image diagnostics originate in submitted PE/metadata; unexpected node faults retain full diagnostics.
-            if (exception is BadImageFormatException)
-                Logger.LogError(
-                    "ContractVersionRead: failed to read static metadata. Category={Category} CodeHash={CodeHash} ExceptionType={ExceptionType}",
-                    registration.Category, codeHash, exception.GetType().FullName);
-            else
-                Logger.LogError(exception,
-                    "ContractVersionRead: failed to read assembly version. Category={Category} CodeHash={CodeHash}",
-                    registration.Category, codeHash);
-            throw;
-        }
+        // Preserve category validation, but never run submitted code to read its version.
+        CheckRunner(registration.Category);
+        using var stream = new MemoryStream(registration.Code.ToByteArray(), writable: false);
+        using var pe = new PEReader(stream);
+        if (!pe.HasMetadata)
+            throw new BadImageFormatException("Contract code has no managed metadata.");
+        var metadata = pe.GetMetadataReader();
+        if (!metadata.IsAssembly)
+            throw new BadImageFormatException("Contract code is not an assembly.");
+        var version = metadata.GetAssemblyDefinition().Version.ToString();
+        Logger.LogInformation(
+            "ContractVersionRead: read assembly version from static metadata. Category={Category} CodeHash={CodeHash} ContractVersion={ContractVersion}",
+            registration.Category, HashHelper.ComputeFrom(registration.Code.ToByteArray()).ToHex(), version);
+        return Task.FromResult(version);
     }
 
     private bool CheckVersion(string previousContractVersion,string newContractVersion)

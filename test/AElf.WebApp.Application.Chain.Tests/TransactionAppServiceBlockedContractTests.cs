@@ -89,7 +89,6 @@ public class TransactionAppServiceBlockedContractTests
         _logger.Invocations.ShouldNotContain(i => i.Method.Name == nameof(ILogger.BeginScope));
         foreach (var entry in RejectionLogs())
         {
-            entry["Method"].ShouldBe(method);
             entry["TransactionId"].ShouldNotBeNull();
             entry["ContractAddress"].ShouldBe(BlockedAddress.ToBase58());
             entry["Endpoint"].ShouldBe(endpoint);
@@ -116,14 +115,15 @@ public class TransactionAppServiceBlockedContractTests
     }
 
     [Fact]
-    public async Task Rejection_Log_Bounds_Untrusted_Method_And_Omits_Parameters()
+    public async Task Rejection_Log_Omits_Method_And_Parameters()
     {
         var method = "Get\r\n" + new string('x', 200);
         const string parameters = "private-parameter-sentinel";
         await Should.ThrowAsync<UserFriendlyException>(() => Invoke("calculateTransactionFee",
             CreateSignedTransaction(BlockedAddress, method, ByteString.CopyFromUtf8(parameters))));
         var log = RejectionLogs().Single();
-        log["Method"].ShouldBe(method.Substring(0, 128).Replace('\r', ' ').Replace('\n', ' '));
+        log.ContainsKey("Method").ShouldBeFalse();
+        log.Values.ShouldNotContain(v => v != null && v.ToString().Contains(method));
         log.Values.ShouldNotContain(v => v != null && v.ToString().Contains(parameters));
         _executor.Invocations.ShouldBeEmpty();
         _readOnly.Invocations.ShouldBeEmpty();

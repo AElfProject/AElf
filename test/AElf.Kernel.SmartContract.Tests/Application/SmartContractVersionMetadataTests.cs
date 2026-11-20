@@ -82,14 +82,7 @@ public class SmartContractVersionMetadataTests
         };
         var runner = CreateRunnerProbe();
         var service = CreateService(runner);
-        var logger = new Mock<ILogger<SmartContractService>>();
-        service.Logger = logger.Object;
         await Should.ThrowAsync<BadImageFormatException>(() => service.DeployContractAsync(Registration(bytes)));
-        logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
-            (LogLevel)i.Arguments[0] == LogLevel.Error &&
-            i.Arguments[2].ToString().Contains("failed to read") &&
-            i.Arguments[2].ToString().Contains(HashHelper.ComputeFrom(bytes).ToHex()) &&
-            i.Arguments[3] == null);
         runner.Verify(r => r.RunAsync(It.IsAny<SmartContractRegistration>()), Times.Never);
     }
 
@@ -105,18 +98,16 @@ public class SmartContractVersionMetadataTests
     }
 
     [Fact]
-    public async Task Internal_Runner_Container_Failure_Retains_Full_Diagnostics()
+    public async Task Internal_Runner_Container_Failure_Preserves_Original_Exception()
     {
         var failure = new InvalidOperationException("runner configuration failure", new IOException("configuration read failure"));
         var runners = new Mock<ISmartContractRunnerContainer>();
         runners.Setup(r => r.GetRunner(It.IsAny<int>())).Throws(failure);
-        var logger = new Mock<ILogger<SmartContractService>>();
-        var service = new SmartContractService(runners.Object) { Logger = logger.Object };
+        var service = new SmartContractService(runners.Object);
         var exception = await Should.ThrowAsync<InvalidOperationException>(() => service.DeployContractAsync(
             Registration(AssemblyBytes(new Version(1, 0, 0, 0)))));
         exception.ShouldBeSameAs(failure);
-        logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
-            (LogLevel)i.Arguments[0] == LogLevel.Error && ReferenceEquals(i.Arguments[3], failure));
+        exception.InnerException.ShouldBeSameAs(failure.InnerException);
     }
 
     [Fact]

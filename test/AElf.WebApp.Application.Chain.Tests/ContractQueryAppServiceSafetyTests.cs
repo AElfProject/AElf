@@ -25,6 +25,11 @@ using Xunit.Abstractions;
 
 namespace AElf.WebApp.Application.Chain.Tests;
 
+// Direct-construction probes set AppService static dependencies shared with the HTTP tests.
+[CollectionDefinition(nameof(ContractQueryAppServiceSafetyCollection), DisableParallelization = true)]
+public class ContractQueryAppServiceSafetyCollection { }
+
+[Collection(nameof(ContractQueryAppServiceSafetyCollection))]
 public class ContractQueryAppServiceSafetyTests : WebAppTestBase
 {
     public ContractQueryAppServiceSafetyTests(ITestOutputHelper output) : base(output) { }
@@ -97,12 +102,13 @@ public class ContractQueryAppServiceSafetyTests : WebAppTestBase
         executives.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), address), Times.Once);
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         var logs = appLog.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log)).ToList();
-        logs.ShouldContain(i => i.Arguments[2].ToString().Contains("ContractQueryHandled") &&
-            i.Arguments[2].ToString().Contains(invalidParams ? "failed to parse" : "formatted stored"));
-        logs.ShouldAllBe(i => !i.Arguments[2].ToString().Contains(sensitive) && i.Arguments[3] == null);
+        logs.ShouldContain(i => (LogLevel)i.Arguments[0] == (invalidParams ? LogLevel.Error : LogLevel.Information));
+        logs.ShouldAllBe(i => !i.Arguments[2].ToString().Contains(sensitive));
+        if (invalidParams)
+            logs.Single().Arguments[3].ShouldBeOfType<InvalidProtocolBufferException>();
         kernelLog.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
-            i.Arguments[2].ToString().Contains("through executive") &&
-            i.Arguments[2].ToString().Contains("no transaction method invoked"));
+            (LogLevel)i.Arguments[0] == LogLevel.Information &&
+            i.Arguments[2].ToString().Contains("through executive"));
     }
     [Theory]
     [InlineData(false)]
@@ -123,20 +129,20 @@ public class ContractQueryAppServiceSafetyTests : WebAppTestBase
         var readOnly = new TransactionReadOnlyExecutionService(executives.Object, Mock.Of<ITransactionContextFactory>(),
             new SyntheticTransactionExecutionProvider());
         var service = new ContractFileDescriptorSetAppService(blockchain.Object, readOnly);
-        var logger = new Mock<ILogger<ContractFileDescriptorSetAppService>>();
-        service.Logger = logger.Object;
+        var logger = new Mock<ILogger<TransactionReadOnlyExecutionService>>();
+        readOnly.Logger = logger.Object;
         (await service.GetContractFileDescriptorSetAsync(address.ToBase58())).ShouldBe(new byte[] { 0 });
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         executives.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), address), Times.Once);
         logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
-            i.Arguments[2].ToString().Contains("ContractQueryHandled") &&
+            (LogLevel)i.Arguments[0] == LogLevel.Information &&
             i.Arguments[2].ToString().Contains("through executive"));
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Descriptor_Query_Retains_Internal_Diagnostics_And_Limits_Invalid_Address(bool invalidAddress)
+    public async Task Descriptor_Query_Preserves_Original_Warning_And_Error_Mapping(bool invalidAddress)
     {
         var failure = new InvalidOperationException("descriptor service failure", new Exception("inner diagnostic"));
         var blockchain = new Mock<IBlockchainService>();
@@ -151,13 +157,12 @@ public class ContractQueryAppServiceSafetyTests : WebAppTestBase
             invalidAddress ? "invalid-private-address" : SampleAddress.AddressList[1].ToBase58()));
         error.Code.ShouldBe(Error.NotFound.ToString());
         var log = logger.Invocations.Single(i => i.Method.Name == nameof(ILogger.Log));
+        ((LogLevel)log.Arguments[0]).ShouldBe(LogLevel.Warning);
+        log.Arguments[3].ShouldNotBeNull();
         if (invalidAddress)
-        {
-            log.Arguments[3].ShouldBeNull();
-            log.Arguments[2].ToString().ShouldNotContain("invalid-private-address");
             readOnly.Invocations.ShouldBeEmpty();
-        }
-        else log.Arguments[3].ShouldBeSameAs(failure);
+        else
+            log.Arguments[3].ShouldBeSameAs(failure);
     }
 
 }

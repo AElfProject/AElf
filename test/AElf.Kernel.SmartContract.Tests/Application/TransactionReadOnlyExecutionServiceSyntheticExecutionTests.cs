@@ -115,6 +115,6 @@ public sealed class TransactionReadOnlyExecutionServiceSyntheticExecutionTests
         return logger.Invocations.Count(invocation =>
             invocation.Method.Name == nameof(ILogger.Log) &&
             (LogLevel)invocation.Arguments[0] == LogLevel.Information &&
-            invocation.Arguments[2].ToString().Contains("ContractExecutionSkipped"));
+            invocation.Arguments[2].ToString().Contains("was synthetically executed."));
     }
 }
