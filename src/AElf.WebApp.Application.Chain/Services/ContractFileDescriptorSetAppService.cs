@@ -4,7 +4,6 @@ using AElf.Kernel;
 using AElf.Kernel.Blockchain.Application;
 using AElf.Kernel.SmartContract.Application;
 using AElf.Types;
-using AElf.WebApp.Application.Chain.Infrastructure;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Volo.Abp;
@@ -39,23 +38,24 @@ public class ContractFileDescriptorSetAppService : ApplicationService, IContract
     /// <returns></returns>
     public async Task<byte[]> GetContractFileDescriptorSetAsync(string address)
     {
-        using var scope = new RpcRequestLogScope(Logger, "contractFileDescriptorSet", _blockchainService.GetChainId());
         Address contractAddress = null;
         try
         {
             contractAddress = Address.FromBase58(address);
             var result = await GetFileDescriptorSetAsync(contractAddress);
             Logger.LogInformation(
-                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} ContractAddress={ContractAddress} TargetMethodInvoked={TargetMethodInvoked}",
-                "executive_path", "descriptor_returned", contractAddress.ToBase58(), false);
+                "ContractQueryHandled: returned file descriptor set through executive. ContractAddress={ContractAddress}",
+                contractAddress.ToBase58());
             return result;
         }
         catch (Exception e)
         {
-            Logger.LogError(
-                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} ContractAddress={ContractAddress} ErrorType={ErrorType}",
-                contractAddress == null ? "address_decoding" : "executive_path", "failed",
-                contractAddress?.ToBase58(), e.GetType().Name);
+            // Invalid address decoding is the only boundary here that consumes the raw request string.
+            if (contractAddress == null && e is (FormatException or ArgumentException))
+                Logger.LogError("ContractQueryHandled: invalid descriptor query address. ExceptionType={ExceptionType}", e.GetType().FullName);
+            else
+                Logger.LogError(e, "ContractQueryHandled: failed to read file descriptor set through executive. ContractAddress={ContractAddress}",
+                    contractAddress?.ToBase58());
             throw new UserFriendlyException(Error.Message[Error.NotFound], Error.NotFound.ToString());
         }
     }

@@ -98,11 +98,11 @@ public class ContractQueryAppServiceSafetyTests : WebAppTestBase
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         var logs = appLog.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log)).ToList();
         logs.ShouldContain(i => i.Arguments[2].ToString().Contains("ContractQueryHandled") &&
-            i.Arguments[2].ToString().Contains(invalidParams ? "parse_failed" : "parameters_formatted"));
+            i.Arguments[2].ToString().Contains(invalidParams ? "failed to parse" : "formatted stored"));
         logs.ShouldAllBe(i => !i.Arguments[2].ToString().Contains(sensitive) && i.Arguments[3] == null);
         kernelLog.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
-            i.Arguments[2].ToString().Contains("ExecutiveAcquired=True") &&
-            i.Arguments[2].ToString().Contains("TargetMethodInvoked=False"));
+            i.Arguments[2].ToString().Contains("through executive") &&
+            i.Arguments[2].ToString().Contains("no transaction method invoked"));
     }
     [Theory]
     [InlineData(false)]
@@ -130,7 +130,34 @@ public class ContractQueryAppServiceSafetyTests : WebAppTestBase
         executives.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), address), Times.Once);
         logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
             i.Arguments[2].ToString().Contains("ContractQueryHandled") &&
-            i.Arguments[2].ToString().Contains("executive_path"));
+            i.Arguments[2].ToString().Contains("through executive"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Descriptor_Query_Retains_Internal_Diagnostics_And_Limits_Invalid_Address(bool invalidAddress)
+    {
+        var failure = new InvalidOperationException("descriptor service failure", new Exception("inner diagnostic"));
+        var blockchain = new Mock<IBlockchainService>();
+        blockchain.Setup(s => s.GetChainAsync()).ReturnsAsync(new AElf.Kernel.Chain
+            { Id = 123, BestChainHash = Hash.Empty, BestChainHeight = 1 });
+        var readOnly = new Mock<ITransactionReadOnlyExecutionService>();
+        readOnly.Setup(s => s.GetFileDescriptorSetAsync(It.IsAny<IChainContext>(), It.IsAny<Address>())).ThrowsAsync(failure);
+        var service = new ContractFileDescriptorSetAppService(blockchain.Object, readOnly.Object);
+        var logger = new Mock<ILogger<ContractFileDescriptorSetAppService>>();
+        service.Logger = logger.Object;
+        var error = await Should.ThrowAsync<Volo.Abp.UserFriendlyException>(() => service.GetContractFileDescriptorSetAsync(
+            invalidAddress ? "invalid-private-address" : SampleAddress.AddressList[1].ToBase58()));
+        error.Code.ShouldBe(Error.NotFound.ToString());
+        var log = logger.Invocations.Single(i => i.Method.Name == nameof(ILogger.Log));
+        if (invalidAddress)
+        {
+            log.Arguments[3].ShouldBeNull();
+            log.Arguments[2].ToString().ShouldNotContain("invalid-private-address");
+            readOnly.Invocations.ShouldBeEmpty();
+        }
+        else log.Arguments[3].ShouldBeSameAs(failure);
     }
 
 }

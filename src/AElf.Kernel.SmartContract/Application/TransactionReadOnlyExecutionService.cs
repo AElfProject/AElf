@@ -33,28 +33,12 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         Timestamp currentBlockTime)
     {
         var transactionContext = _transactionContextFactory.Create(transaction, chainContext, currentBlockTime);
-        using var executionScope = Logger.BeginScope(new Dictionary<string, object>
-        {
-            ["TransactionId"] = transaction.GetHash().ToHex(),
-            ["ContractAddress"] = transaction.To?.Value.Length == AElfConstants.AddressHashLength
-                ? transaction.To.ToBase58() : null,
-            ["Method"] = BoundedMethodName(transaction.MethodName),
-            ["ExecutionSource"] = "read_only_execution",
-            ["ExecutionBlockHeight"] = transactionContext.BlockHeight,
-            ["PreviousBlockHash"] = chainContext.BlockHash?.ToHex()
-        });
         if (_syntheticTransactionExecutionProvider.TryApply(transaction, transactionContext.Trace))
         {
             Logger.LogInformation(
-                "ContractExecutionSkipped Reason={Reason} Phase={Phase} Result={Result} " +
-                "TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method} " +
-                "ExecutiveAcquired={ExecutiveAcquired} Depth={Depth} OriginTransactionId={OriginTransactionId} " +
-                "BlockHeight={BlockHeight} PreviousBlockHash={PreviousBlockHash}",
-                "blocked_contract_address", "read_only_execution", "synthetic_success",
+                "ContractExecutionSkipped: blocked contract. TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method}",
                 transactionContext.Trace.TransactionId.ToHex(), transaction.To.ToBase58(),
-                BoundedMethodName(transaction.MethodName), false, transactionContext.CallDepth,
-                transactionContext.OriginTransactionId?.ToHex(), transactionContext.BlockHeight,
-                chainContext.BlockHash?.ToHex());
+                BoundedMethodName(transaction.MethodName));
             return transactionContext.Trace;
         }
         var executive = await _smartContractExecutiveService.GetExecutiveAsync(
@@ -111,18 +95,16 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         }
         catch (Exception exception)
         {
-            Logger.LogError(
-                "ContractQueryHandled Query={Query} QueryMethod={QueryMethod} Result={Result} ExecutiveAcquired={ExecutiveAcquired} TargetMethodInvoked={TargetMethodInvoked} ContractAddress={ContractAddress} SnapshotBlockHeight={SnapshotBlockHeight} SnapshotBlockHash={SnapshotBlockHash} ErrorType={ErrorType}",
-                query, "executive_path", "failed", executive != null, false, contractAddress,
-                chainContext?.BlockHeight, chainContext?.BlockHash?.ToHex(), exception.GetType().Name);
+            Logger.LogError(exception,
+                "ContractQueryHandled: failed to read {Query} through executive. ContractAddress={ContractAddress}",
+                query, contractAddress);
             throw;
         }
 
         // Acquisition may initialize a new executive or reuse one. This path does not call ApplyAsync.
         Logger.LogInformation(
-            "ContractQueryHandled Query={Query} QueryMethod={QueryMethod} Result={Result} ExecutiveAcquired={ExecutiveAcquired} TargetMethodInvoked={TargetMethodInvoked} ContractAddress={ContractAddress} SnapshotBlockHeight={SnapshotBlockHeight} SnapshotBlockHash={SnapshotBlockHash}",
-            query, "executive_path", "returned", executive != null, false, contractAddress,
-            chainContext?.BlockHeight, chainContext?.BlockHash?.ToHex());
+            "ContractQueryHandled: read {Query} through executive; no transaction method invoked. ContractAddress={ContractAddress}",
+            query, contractAddress);
         return output;
     }
 

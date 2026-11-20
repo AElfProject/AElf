@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -59,9 +60,7 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         CountSyntheticExecutionLogs(logger, LogLevel.Information).ShouldBe(1);
         CountSyntheticExecutionLogs(logger, LogLevel.Warning).ShouldBe(0);
-        logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.BeginScope) &&
-            ((IEnumerable<KeyValuePair<string, object>>)i.Arguments[0]).Any(p =>
-                p.Key == "ExecutionBlockHash" && Equals(p.Value, blockHeader.GetHash().ToHex())));
+        logger.Invocations.ShouldNotContain(i => i.Method.Name == nameof(ILogger.BeginScope));
     }
 
     [Fact]
@@ -113,12 +112,45 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         var skipped = logger.Invocations.Single(i => i.Method.Name == nameof(ILogger.Log) &&
             i.Arguments[2].ToString().Contains("ContractExecutionSkipped"));
         var fields = ((IEnumerable<KeyValuePair<string, object>>)skipped.Arguments[2]).ToDictionary(p => p.Key, p => p.Value);
-        fields["Depth"].ShouldBe(1);
-        fields["OriginTransactionId"].ShouldBe(outer.GetHash().ToHex());
-        fields["ExecutiveAcquired"].ShouldBe(true);
-        logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.BeginScope) &&
-            ((IEnumerable<KeyValuePair<string, object>>)i.Arguments[0]).Any(p =>
-                p.Key == "ParentTransactionId" && Equals(p.Value, outer.GetHash().ToHex())));
+        fields["TransactionId"].ShouldBe(CreateTransaction(BypassedContractAddress, "OtherMethod").GetHash().ToHex());
+        fields["ContractAddress"].ShouldBe(BypassedContractAddress.ToBase58());
+        fields["Method"].ShouldBe("OtherMethod");
+        logger.Invocations.ShouldNotContain(i => i.Method.Name == nameof(ILogger.BeginScope));
+    }
+
+    [Fact]
+    public async Task Internal_Execution_Fault_Preserves_Full_Diagnostics_And_Original_Trace()
+    {
+        var inner = new IOException("state read failed");
+        var failure = new InvalidOperationException("internal execution failure", inner);
+        ITransactionContext observed = null;
+        var executive = CreateExecutive();
+        executive.Setup(e => e.ApplyAsync(It.IsAny<ITransactionContext>()))
+            .Callback<ITransactionContext>(context => observed = context)
+            .ThrowsAsync(failure);
+        var executives = new Mock<ISmartContractExecutiveService>();
+        var service = CreateService(executive.Object, executiveService: executives);
+        var logger = new Mock<ILogger<PlainTransactionExecutingService>>();
+        service.Logger = logger.Object;
+        var thrown = await Should.ThrowAsync<InvalidOperationException>(() => service.ExecuteAsync(
+            new TransactionExecutingDto
+            {
+                BlockHeader = CreateBlockHeader(),
+                Transactions = new[] { CreateTransaction(SampleAddress.AddressList[1]) }
+            }, CancellationToken.None));
+        thrown.ShouldBeSameAs(failure);
+        observed.Trace.ExecutionStatus.ShouldBe(ExecutionStatus.ContractError);
+        // Rethrowing adds caller frames to the exception after the trace captured its original text.
+        observed.Trace.Error.ShouldContain(failure.Message);
+        observed.Trace.Error.ShouldContain(inner.Message);
+        observed.Trace.Error.ShouldContain("ExecuteOneAsync");
+        var errors = logger.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log) &&
+            (LogLevel)i.Arguments[0] == LogLevel.Error).ToList();
+        errors.Count.ShouldBe(2); // Transaction and block failure boundaries both retain diagnostics.
+        errors.ShouldAllBe(i => ReferenceEquals(i.Arguments[3], failure));
+        failure.StackTrace.ShouldNotBeNullOrEmpty();
+        failure.InnerException.ShouldBeSameAs(inner);
+        executives.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(), executive.Object), Times.Once);
     }
 
     [Fact]

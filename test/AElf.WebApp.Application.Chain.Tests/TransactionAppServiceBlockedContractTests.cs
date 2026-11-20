@@ -86,10 +86,11 @@ public class TransactionAppServiceBlockedContractTests
         _cache.Invocations.ShouldBeEmpty();
         _events.Invocations.ShouldBeEmpty();
         RejectionLogs().Count.ShouldBe(2);
-        RejectionLogs().Select(s => s["RequestId"]).Distinct().Count().ShouldBe(2);
+        _logger.Invocations.ShouldNotContain(i => i.Method.Name == nameof(ILogger.BeginScope));
         foreach (var entry in RejectionLogs())
         {
-            entry["Reason"].ShouldBe("blocked_contract_address");
+            entry["Method"].ShouldBe(method);
+            entry["TransactionId"].ShouldNotBeNull();
             entry["ContractAddress"].ShouldBe(BlockedAddress.ToBase58());
             entry["Endpoint"].ShouldBe(endpoint);
         }
@@ -112,6 +113,20 @@ public class TransactionAppServiceBlockedContractTests
         _readOnly.Invocations.ShouldBeEmpty();
         _executor.Invocations.ShouldBeEmpty();
         RejectionLogs().Single()["ContractAddress"].ShouldBe(BlockedAddress.ToBase58());
+    }
+
+    [Fact]
+    public async Task Rejection_Log_Bounds_Untrusted_Method_And_Omits_Parameters()
+    {
+        var method = "Get\r\n" + new string('x', 200);
+        const string parameters = "private-parameter-sentinel";
+        await Should.ThrowAsync<UserFriendlyException>(() => Invoke("calculateTransactionFee",
+            CreateSignedTransaction(BlockedAddress, method, ByteString.CopyFromUtf8(parameters))));
+        var log = RejectionLogs().Single();
+        log["Method"].ShouldBe(method.Substring(0, 128).Replace('\r', ' ').Replace('\n', ' '));
+        log.Values.ShouldNotContain(v => v != null && v.ToString().Contains(parameters));
+        _executor.Invocations.ShouldBeEmpty();
+        _readOnly.Invocations.ShouldBeEmpty();
     }
 
     [Theory]
@@ -199,7 +214,7 @@ public class TransactionAppServiceBlockedContractTests
         _events.Invocations.ShouldBeEmpty();
         RejectionLogs().Count.ShouldBe(2);
         RejectionLogs().Select(e => (int)e["BatchIndex"]).ShouldBe(malformedFirst ? new[] { 1, 3 } : new[] { 0, 2 });
-        RejectionLogs().Select(e => e["RequestId"]).Distinct().Count().ShouldBe(1);
+        RejectionLogs().ShouldAllBe(e => Equals(e["Endpoint"], "sendTransactions"));
     }
 
     [Fact]

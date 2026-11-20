@@ -73,7 +73,6 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
     /// <returns></returns>
     public async Task<TransactionResultDto> GetTransactionResultAsync(string transactionId)
     {
-        using var request = new RpcRequestLogScope(Logger, "transactionResult", _blockchainService.GetChainId());
         Hash transactionIdHash;
         try
         {
@@ -130,7 +129,6 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
     /// <returns></returns>
     public async Task<TransactionResultDto> GetTransactionResultWithBVPAsync(string transactionId)
     {
-        using var request = new RpcRequestLogScope(Logger, "transactionResultWithBVP", _blockchainService.GetChainId());
         Hash transactionIdHash;
         try
         {
@@ -202,7 +200,6 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
     public async Task<List<TransactionResultDto>> GetTransactionResultsAsync(string blockHash, int offset = 0,
         int limit = 10)
     {
-        using var request = new RpcRequestLogScope(Logger, "transactionResults", _blockchainService.GetChainId());
         if (offset < 0)
             throw new UserFriendlyException(Error.Message[Error.InvalidOffset], Error.InvalidOffset.ToString());
 
@@ -383,23 +380,24 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
             contractAddress, methodName, throwException);
     }
 
+    private static string BoundedMethodName(string method)
+    {
+        if (method == null) return null;
+        var bounded = method.Length > 128 ? method.Substring(0, 128) : method;
+        return bounded.Replace('\r', ' ').Replace('\n', ' ');
+    }
+
     private async Task FormatTransactionParamsAsync(TransactionDto transaction, ByteString @params, Hash transactionId)
     {
         var address = Address.FromBase58(transaction.To);
-        using var scope = Logger.BeginScope(new Dictionary<string, object>
-        {
-            ["TransactionId"] = transactionId.ToHex(),
-            ["ContractAddress"] = address.ToBase58(),
-            ["Method"] = RpcRequestLogScope.BoundedMethodName(transaction.MethodName)
-        });
         var methodDescriptor =
             await GetContractMethodDescriptorAsync(address, transaction.MethodName, false);
 
         if (methodDescriptor == null)
         {
             Logger.LogInformation(
-                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} TargetMethodInvoked={TargetMethodInvoked}",
-                "executive_path", "descriptor_unavailable", false);
+                "ContractQueryHandled: descriptor unavailable for stored parameters. TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method}",
+                transactionId.ToHex(), address.ToBase58(), BoundedMethodName(transaction.MethodName));
             return;
         }
 
@@ -408,14 +406,19 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
             var parameters = methodDescriptor.InputType.Parser.ParseFrom(@params);
             transaction.Params = JsonFormatter.ToDiagnosticString(parameters);
             Logger.LogInformation(
-                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} TargetMethodInvoked={TargetMethodInvoked}",
-                "executive_path", "parameters_formatted", false);
+                "ContractQueryHandled: formatted stored parameters through executive descriptors. TransactionId={TransactionId} ContractAddress={ContractAddress} Method={Method}",
+                transactionId.ToHex(), address.ToBase58(), BoundedMethodName(transaction.MethodName));
         }
         catch (Exception exception)
         {
-            Logger.LogError(
-                "ContractQueryHandled QueryMethod={QueryMethod} Result={Result} TargetMethodInvoked={TargetMethodInvoked} ErrorType={ErrorType}",
-                "executive_path", "parse_failed", false, exception.GetType().Name);
+            // Protobuf decoding errors originate in stored transaction parameters; do not echo those bytes.
+            if (exception is InvalidProtocolBufferException)
+                Logger.LogError(
+                    "ContractQueryHandled: failed to parse stored parameters. TransactionId={TransactionId} ExceptionType={ExceptionType}",
+                    transactionId.ToHex(), exception.GetType().FullName);
+            else
+                Logger.LogError(exception, "ContractQueryHandled: failed to format stored parameters. TransactionId={TransactionId}",
+                    transactionId.ToHex());
         }
     }
 }

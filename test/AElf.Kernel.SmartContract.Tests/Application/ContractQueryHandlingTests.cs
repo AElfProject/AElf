@@ -49,18 +49,17 @@ public class ContractQueryHandlingTests
         executiveService.Verify(s => s.PutExecutiveAsync(chain, address, executive.Object), Times.Exactly(2));
         var logs = logger.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log))
             .Select(i => i.Arguments[2].ToString()).ToList();
-        logs.Count(l => l.Contains("ContractQueryHandled") && l.Contains("executive_path") &&
-            l.Contains("ExecutiveAcquired=True") && l.Contains("TargetMethodInvoked=False")).ShouldBe(2);
+        logs.Count(l => l.Contains("ContractQueryHandled") && l.Contains("through executive") &&
+            l.Contains("no transaction method invoked")).ShouldBe(2);
         logs.ShouldAllBe(l => !l.Contains("read_static_metadata"));
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task Failed_Executive_Acquisition_Is_Logged_Without_External_Exception_Message(bool invalidAddress)
+    public async Task Failed_Executive_Acquisition_Preserves_Diagnostics_And_Original_Exception(bool invalidAddress)
     {
-        const string sensitive = "code-or-params-must-not-be-logged";
-        var originalException = new InvalidOperationException(sensitive);
+        var originalException = new InvalidOperationException("internal acquisition failure", new Exception("inner diagnostic"));
         var executiveService = new Mock<ISmartContractExecutiveService>();
         executiveService.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
             .ThrowsAsync(originalException);
@@ -74,8 +73,8 @@ public class ContractQueryHandlingTests
         exception.ShouldBeSameAs(originalException);
         var logs = logger.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log)).ToList();
         logs.ShouldContain(i => (LogLevel)i.Arguments[0] == LogLevel.Error &&
-            i.Arguments[2].ToString().Contains("ExecutiveAcquired=False"));
-        logs.ShouldAllBe(i => !i.Arguments[2].ToString().Contains(sensitive) && i.Arguments[3] == null);
+            i.Arguments[2].ToString().Contains("failed to read"));
+        logs.ShouldAllBe(i => ReferenceEquals(i.Arguments[3], originalException));
         executiveService.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(),
             It.IsAny<IExecutive>()), Times.Never);
     }

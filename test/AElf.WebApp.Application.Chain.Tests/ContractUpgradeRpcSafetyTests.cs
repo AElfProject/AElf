@@ -70,21 +70,18 @@ public class ContractUpgradeRpcSafetyTests
 
             var events = fixture.Logs.Where(l => l.Fields.TryGetValue("{OriginalFormat}", out var format) &&
                 format.ToString().Contains("ContractVersionRead")).ToList();
-            events.Count.ShouldBe(2);
+            events.Count.ShouldBe(1);
             events.ShouldAllBe(l => l.Level == LogLevel.Information &&
                 Equals(l.Fields["CodeHash"], HashHelper.ComputeFrom(code).ToHex()) &&
-                Equals(l.Fields["ReadMethod"], "read_static_metadata"));
-            events.ShouldContain(l => Equals(l.Fields["Stage"], "assembly_version") &&
-                Equals(l.Fields["ContractVersion"], version.ToString()) && Equals(l.Fields["Result"], "read"));
-            events.ShouldContain(l => Equals(l.Fields["Stage"], "version_comparison") &&
-                Equals(l.Fields["Result"], expected ? "subsequent" : "not_subsequent"));
+                Equals(l.Fields["ContractVersion"], version.ToString()) &&
+                l.Fields["{OriginalFormat}"].ToString().Contains("static metadata"));
             if (!accepted)
                 fixture.LastError.ShouldContain("lower than the effective version");
         }
     }
 
     [Fact]
-    public async Task Repeated_Simulation_Uses_Independent_Request_Ids_And_Correlated_Version_Logs()
+    public async Task Repeated_Simulation_Logs_Each_Metadata_Read_Without_Additional_Scopes()
     {
         var fixture = new UpgradeFixture();
         var transaction = fixture.CreateTransaction("ProposeUpdateContract", AssemblyBytes(new Version(2, 0, 0, 0)));
@@ -92,12 +89,11 @@ public class ContractUpgradeRpcSafetyTests
         (await fixture.Invoke("executeTransaction", transaction)).ShouldBeTrue();
         fixture.VersionChecks.ShouldBe(2);
         fixture.Runner.Verify(r => r.RunAsync(It.IsAny<SmartContractRegistration>()), Times.Never);
-        var reads = fixture.Logs.Where(l => l.Fields.TryGetValue("Stage", out var stage) &&
-            Equals(stage, "assembly_version")).ToList();
+        var reads = fixture.Logs.Where(l => l.Fields.TryGetValue("{OriginalFormat}", out var format) &&
+            format.ToString().Contains("ContractVersionRead")).ToList();
         reads.Count.ShouldBe(2);
-        reads.ShouldAllBe(l => l.Fields.ContainsKey("RequestId") &&
-            Equals(l.Fields["TransactionId"], transaction.GetHash().ToHex()));
-        reads.Select(l => l.Fields["RequestId"]).Distinct().Count().ShouldBe(2);
+        reads.ShouldAllBe(l => l.Level == LogLevel.Information && !l.Fields.ContainsKey("RequestId") && !l.Fields.ContainsKey("ExecutionBlockHash"));
+
     }
 
     private sealed class UpgradeFixture
@@ -119,13 +115,12 @@ public class ContractUpgradeRpcSafetyTests
 
         public UpgradeFixture()
         {
-            var scopes = new LoggerExternalScopeProvider();
             Runner.SetupGet(r => r.Category).Returns(ProbeCategory);
             Runner.Setup(r => r.RunAsync(It.IsAny<SmartContractRegistration>()))
                 .Throws(new InvalidOperationException("SUBMITTED_CODE_RUNNER_PROBE: no executive may be created."));
             var versions = new SmartContractService(new SmartContractRunnerContainer(new[] { Runner.Object }))
             {
-                Logger = new CaptureLogger<SmartContractService>(Logs, scopes)
+                Logger = new CaptureLogger<SmartContractService>(Logs)
             };
             var bridge = new Mock<IHostSmartContractBridgeContext>();
             bridge.SetupProperty(c => c.TransactionContext);
@@ -187,7 +182,7 @@ public class ContractUpgradeRpcSafetyTests
             var synthetic = new SyntheticTransactionExecutionProvider();
             var readOnly = new TransactionReadOnlyExecutionService(Executives.Object, contexts, synthetic)
             {
-                Logger = new CaptureLogger<TransactionReadOnlyExecutionService>(Logs, scopes)
+                Logger = new CaptureLogger<TransactionReadOnlyExecutionService>(Logs)
             };
             // The estimator's real plain executor runs its pre-plugin stage. This controlled plugin
             // emits no fee transaction, so an unrelated balance failure cannot hide the version check.
@@ -202,7 +197,7 @@ public class ContractUpgradeRpcSafetyTests
             var plain = new PlainTransactionExecutingService(Executives.Object, Array.Empty<IPostExecutionPlugin>(),
                 new[] { prePlugin.Object }, contexts, new DefaultFeatureDisableService(), synthetic)
             {
-                Logger = new CaptureLogger<PlainTransactionExecutingService>(Logs, scopes)
+                Logger = new CaptureLogger<PlainTransactionExecutingService>(Logs)
             };
             var chain = new Mock<IBlockchainService>();
             chain.Setup(s => s.GetChainId()).Returns(123);
@@ -218,7 +213,7 @@ public class ContractUpgradeRpcSafetyTests
                 Mock.Of<IObjectMapper<ChainApplicationWebAppAElfModule>>(),
                 Mock.Of<ITransactionResultStatusCacheProvider>(), plain, options.Object, multi.Object)
             {
-                Logger = new CaptureLogger<TransactionAppService>(Logs, scopes)
+                Logger = new CaptureLogger<TransactionAppService>(Logs)
             };
         }
 
@@ -288,19 +283,16 @@ public class ContractUpgradeRpcSafetyTests
     private sealed class CaptureLogger<T> : ILogger<T>
     {
         private readonly List<LogEntry> _entries;
-        private readonly LoggerExternalScopeProvider _scopes;
-        public CaptureLogger(List<LogEntry> entries, LoggerExternalScopeProvider scopes)
+        public CaptureLogger(List<LogEntry> entries)
         {
             _entries = entries;
-            _scopes = scopes;
         }
-        public IDisposable BeginScope<TState>(TState state) => _scopes.Push(state);
+        public IDisposable BeginScope<TState>(TState state) => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception exception,
             Func<TState, Exception, string> formatter)
         {
             var fields = new Dictionary<string, object>();
-            _scopes.ForEachScope((scope, values) => AddFields(scope, values), fields);
             AddFields(state, fields);
             lock (_entries)
                 _entries.Add(new LogEntry { Level = logLevel, Fields = fields });
