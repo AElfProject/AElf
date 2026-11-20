@@ -83,8 +83,6 @@ public class ContractQueryAppServiceSafetyTests : WebAppTestBase
         executives.Setup(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), address, executive.Object)).Returns(Task.CompletedTask);
         var readOnly = new TransactionReadOnlyExecutionService(executives.Object, Mock.Of<ITransactionContextFactory>(),
             new SyntheticTransactionExecutionProvider());
-        var kernelLog = new Mock<ILogger<TransactionReadOnlyExecutionService>>();
-        readOnly.Logger = kernelLog.Object;
         var options = new Mock<IOptionsMonitor<WebAppOptions>>();
         options.SetupGet(o => o.CurrentValue).Returns(new WebAppOptions());
         var txOptions = new Mock<IOptionsMonitor<TransactionOptions>>();
@@ -102,13 +100,12 @@ public class ContractQueryAppServiceSafetyTests : WebAppTestBase
         executives.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), address), Times.Once);
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         var logs = appLog.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log)).ToList();
-        logs.ShouldContain(i => (LogLevel)i.Arguments[0] == (invalidParams ? LogLevel.Error : LogLevel.Information));
         logs.ShouldAllBe(i => !i.Arguments[2].ToString().Contains(sensitive));
         if (invalidParams)
+        {
+            ((LogLevel)logs.Single().Arguments[0]).ShouldBe(LogLevel.Error);
             logs.Single().Arguments[3].ShouldBeOfType<InvalidProtocolBufferException>();
-        kernelLog.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
-            (LogLevel)i.Arguments[0] == LogLevel.Information &&
-            i.Arguments[2].ToString().Contains("through executive"));
+        }
     }
     [Theory]
     [InlineData(false)]
@@ -129,14 +126,9 @@ public class ContractQueryAppServiceSafetyTests : WebAppTestBase
         var readOnly = new TransactionReadOnlyExecutionService(executives.Object, Mock.Of<ITransactionContextFactory>(),
             new SyntheticTransactionExecutionProvider());
         var service = new ContractFileDescriptorSetAppService(blockchain.Object, readOnly);
-        var logger = new Mock<ILogger<TransactionReadOnlyExecutionService>>();
-        readOnly.Logger = logger.Object;
         (await service.GetContractFileDescriptorSetAsync(address.ToBase58())).ShouldBe(new byte[] { 0 });
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         executives.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), address), Times.Once);
-        logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
-            (LogLevel)i.Arguments[0] == LogLevel.Information &&
-            i.Arguments[2].ToString().Contains("through executive"));
     }
 
     [Theory]

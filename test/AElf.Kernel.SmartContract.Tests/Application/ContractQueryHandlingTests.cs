@@ -5,7 +5,6 @@ using System.Threading.Tasks;
 using AElf.Kernel.SmartContract.Infrastructure;
 using AElf.Types;
 using Google.Protobuf.Reflection;
-using Microsoft.Extensions.Logging;
 using Moq;
 using Shouldly;
 using Xunit;
@@ -63,8 +62,6 @@ public class ContractQueryHandlingTests
             .Returns(Task.CompletedTask);
         var service = new TransactionReadOnlyExecutionService(executiveService.Object,
             Mock.Of<ITransactionContextFactory>(), new SyntheticTransactionExecutionProvider());
-        var logger = new Mock<ILogger<TransactionReadOnlyExecutionService>>();
-        service.Logger = logger.Object;
         var chain = new ChainContext { BlockHash = Hash.Empty, BlockHeight = 5 };
         // Reuse the same executive; returning it to the pool does not imply no initialization occurred.
         for (var i = 0; i < 2; i++)
@@ -77,9 +74,6 @@ public class ContractQueryHandlingTests
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         executiveService.Verify(s => s.GetExecutiveAsync(chain, address), Times.Exactly(2));
         executiveService.Verify(s => s.PutExecutiveAsync(chain, address, executive.Object), Times.Exactly(2));
-        var logs = logger.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log)).ToList();
-        logs.Count(l => (LogLevel)l.Arguments[0] == LogLevel.Information &&
-            l.Arguments[2].ToString().Contains("through executive")).ShouldBe(2);
     }
 
     [Theory]
@@ -93,8 +87,6 @@ public class ContractQueryHandlingTests
             .ThrowsAsync(originalException);
         var service = new TransactionReadOnlyExecutionService(executiveService.Object,
             Mock.Of<ITransactionContextFactory>(), new SyntheticTransactionExecutionProvider());
-        var logger = new Mock<ILogger<TransactionReadOnlyExecutionService>>();
-        service.Logger = logger.Object;
         var exception = await Should.ThrowAsync<InvalidOperationException>(() => service.GetFileDescriptorSetAsync(
             new ChainContext { BlockHash = Hash.Empty, BlockHeight = 5 },
             invalidAddress ? new Address() : SampleAddress.AddressList[0]));

@@ -69,7 +69,6 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
                 await _smartContractExecutiveService.PutExecutiveAsync(chainContext, address, executive);
         }
 
-        Logger.LogInformation("Read contract file descriptor set through executive.");
         return output;
     }
 
@@ -90,7 +89,6 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
                 await _smartContractExecutiveService.PutExecutiveAsync(chainContext, address, executive);
         }
 
-        Logger.LogInformation("Read contract file descriptors through executive.");
         return output;
     }
 

@@ -392,7 +392,6 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
         {
             var parameters = methodDescriptor.InputType.Parser.ParseFrom(@params);
             transaction.Params = JsonFormatter.ToDiagnosticString(parameters);;
-            Logger.LogInformation("Formatted transaction parameters using contract descriptors.");
         }
         catch (Exception exception)
         {
