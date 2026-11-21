@@ -395,7 +395,7 @@ public class TransactionResultAppService : AElfAppService, ITransactionResultApp
         }
         catch (Exception exception)
         {
-            Logger.LogError(exception, "Failed to parse transaction params");
+            Logger.LogError(exception, "Failed to parse transaction params: {params}", transaction.Params);
         }
     }
 }
