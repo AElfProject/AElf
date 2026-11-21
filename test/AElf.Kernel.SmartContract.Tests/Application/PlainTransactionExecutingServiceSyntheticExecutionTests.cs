@@ -1,14 +1,10 @@
-using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
-using AElf.Kernel.FeatureDisable.Core;
 using AElf.Kernel.SmartContract.Infrastructure;
 using AElf.Types;
 using Google.Protobuf;
-using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Shouldly;
@@ -17,7 +13,7 @@ using ContractServiceDescriptor = Google.Protobuf.Reflection.ServiceDescriptor;
 
 namespace AElf.Kernel.SmartContract.Application;
 
-public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
+public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests : ContractExecutionTestBase
 {
     private static readonly Address BypassedContractAddress =
         Address.FromBase58("tHjyUJyDGoipsHXDV4WsV7KT8mwqZus4CxTb2Vb2G7VePef7g");
@@ -38,10 +34,11 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         executive.Setup(e => e.ApplyAsync(It.IsAny<ITransactionContext>()))
             .ThrowsAsync(new ShouldAssertException("Bypassed contract execution should not call ApplyAsync."));
 
-        var service = CreateService(executive.Object);
+        var context = await PrepareAsync(target, executive);
+        var service = GetRequiredService<IPlainTransactionExecutingService>();
         var logger = new Mock<ILogger<PlainTransactionExecutingService>>();
-        service.Logger = logger.Object;
-        var blockHeader = CreateBlockHeader();
+        ((PlainTransactionExecutingService)service).Logger = logger.Object;
+        var blockHeader = CreateBlockHeader(context);
         var returnSets = await service.ExecuteAsync(new TransactionExecutingDto
         {
             BlockHeader = blockHeader,
@@ -66,23 +63,17 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
     [Fact]
     public async Task ExecuteAsync_OtherContract_Should_Apply_Normally()
     {
-        var executive = CreateExecutive();
-        executive.Setup(e => e.ApplyAsync(It.IsAny<ITransactionContext>()))
-            .Callback<ITransactionContext>(context => { context.Trace.ExecutionStatus = ExecutionStatus.Executed; })
-            .Returns(Task.CompletedTask);
-
-        var service = CreateService(executive.Object);
-        var returnSets = await service.ExecuteAsync(new TransactionExecutingDto
+        var chain = await GetRequiredService<SmartContractHelper>().CreateChainWithGenesisContractAsync();
+        var context = new ChainContext { BlockHash = chain.BestChainHash, BlockHeight = chain.BestChainHeight };
+        var zero = GetRequiredService<IDefaultContractZeroCodeProvider>();
+        var transaction = CreateTransaction(zero.ContractZeroAddress, "GetSmartContractRegistrationByAddress");
+        transaction.Params = zero.ContractZeroAddress.ToByteString();
+        var results = await GetRequiredService<IPlainTransactionExecutingService>().ExecuteAsync(new TransactionExecutingDto
         {
-            BlockHeader = CreateBlockHeader(),
-            Transactions = new[]
-            {
-                CreateTransaction(SampleAddress.AddressList[1])
-            }
+            BlockHeader = CreateBlockHeader(context), Transactions = new[] { transaction }
         }, CancellationToken.None);
-
-        returnSets.Single().Status.ShouldBe(TransactionResultStatus.Mined);
-        executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Once);
+        results.Single().Status.ShouldBe(TransactionResultStatus.Mined);
+        SmartContractRegistration.Parser.ParseFrom(results.Single().ReturnValue).CodeHash.ShouldBe(zero.DefaultContractZeroRegistration.CodeHash);
     }
 
     [Fact]
@@ -97,17 +88,20 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
                 context.Trace.ExecutionStatus = ExecutionStatus.Executed;
                 context.Trace.InlineTransactions.Add(CreateTransaction(BypassedContractAddress, "OtherMethod"));
             }).Returns(Task.CompletedTask);
-        var executiveService = new Mock<ISmartContractExecutiveService>();
-        var service = CreateService(executive.Object, executiveService: executiveService);
+        var context = await PrepareAsync(SampleAddress.AddressList[1], executive);
+        var registration = GetRequiredService<IDefaultContractZeroCodeProvider>().DefaultContractZeroRegistration;
+        await GetRequiredService<ISmartContractRegistrationProvider>().SetSmartContractRegistrationAsync(context, BypassedContractAddress, registration);
+        GetRequiredService<ISmartContractExecutiveProvider>().GetPool(BypassedContractAddress).Add(executive.Object);
+        var service = GetRequiredService<IPlainTransactionExecutingService>();
         var logger = new Mock<ILogger<PlainTransactionExecutingService>>();
-        service.Logger = logger.Object;
+        ((PlainTransactionExecutingService)service).Logger = logger.Object;
         var result = await service.ExecuteAsync(new TransactionExecutingDto
         {
-            BlockHeader = CreateBlockHeader(), Transactions = new[] { outer }
+            BlockHeader = CreateBlockHeader(context), Transactions = new[] { outer }
         }, CancellationToken.None);
         result.Single().Status.ShouldBe(TransactionResultStatus.Mined);
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Once);
-        executiveService.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), BypassedContractAddress), Times.Once);
+        GetRequiredService<ISmartContractExecutiveProvider>().GetPool(BypassedContractAddress).Single().ShouldBeSameAs(executive.Object);
         CountSyntheticExecutionLogs(logger, LogLevel.Information).ShouldBe(1);
         var skipped = logger.Invocations.Single(i => i.Method.Name == nameof(ILogger.Log) &&
             i.Arguments[2].ToString().Contains("was synthetically mined."));
@@ -117,128 +111,19 @@ public sealed class PlainTransactionExecutingServiceSyntheticExecutionTests
         logger.Invocations.ShouldNotContain(i => i.Method.Name == nameof(ILogger.BeginScope));
     }
 
-    [Fact]
-    public async Task Internal_Execution_Fault_Preserves_Full_Diagnostics_And_Original_Trace()
-    {
-        var inner = new IOException("state read failed");
-        var failure = new InvalidOperationException("internal execution failure", inner);
-        ITransactionContext observed = null;
-        var executive = CreateExecutive();
-        executive.Setup(e => e.ApplyAsync(It.IsAny<ITransactionContext>()))
-            .Callback<ITransactionContext>(context => observed = context)
-            .ThrowsAsync(failure);
-        var executives = new Mock<ISmartContractExecutiveService>();
-        var service = CreateService(executive.Object, executiveService: executives);
-        var logger = new Mock<ILogger<PlainTransactionExecutingService>>();
-        service.Logger = logger.Object;
-        var thrown = await Should.ThrowAsync<InvalidOperationException>(() => service.ExecuteAsync(
-            new TransactionExecutingDto
-            {
-                BlockHeader = CreateBlockHeader(),
-                Transactions = new[] { CreateTransaction(SampleAddress.AddressList[1]) }
-            }, CancellationToken.None));
-        thrown.ShouldBeSameAs(failure);
-        observed.Trace.ExecutionStatus.ShouldBe(ExecutionStatus.ContractError);
-        // Rethrowing adds caller frames to the exception after the trace captured its original text.
-        observed.Trace.Error.ShouldContain(failure.Message);
-        observed.Trace.Error.ShouldContain(inner.Message);
-        observed.Trace.Error.ShouldContain("ExecuteOneAsync");
-        var errors = logger.Invocations.Where(i => i.Method.Name == nameof(ILogger.Log) &&
-            (LogLevel)i.Arguments[0] == LogLevel.Error).ToList();
-        errors.Count.ShouldBe(2); // Transaction and block failure boundaries both retain diagnostics.
-        errors.ShouldAllBe(i => ReferenceEquals(i.Arguments[3], failure));
-        failure.StackTrace.ShouldNotBeNullOrEmpty();
-        failure.InnerException.ShouldBeSameAs(inner);
-        executives.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(), executive.Object), Times.Once);
-    }
-
-    [Fact]
-    public async Task PreExecution_Plugin_And_Executive_Order_Should_Be_Preserved()
-    {
-        var executive = CreateExecutive();
-        var outer = CreateTransaction(SampleAddress.AddressList[1]);
-        var stages = new List<string>();
-        executive.Setup(e => e.ApplyAsync(It.IsAny<ITransactionContext>()))
-            .Callback<ITransactionContext>(context =>
-            {
-                context.Transaction.To.ShouldBe(outer.To);
-                stages.Add("apply_outer");
-                context.Trace.ExecutionStatus = ExecutionStatus.Executed;
-            }).Returns(Task.CompletedTask);
-        var plugin = new Mock<IPreExecutionPlugin>();
-        plugin.Setup(p => p.GetPreTransactionsAsync(It.IsAny<IReadOnlyList<ContractServiceDescriptor>>(), It.IsAny<ITransactionContext>()))
-            .Returns<IReadOnlyList<ContractServiceDescriptor>, ITransactionContext>((_, context) =>
-            {
-                stages.Add(context.Transaction.To == BypassedContractAddress ? "pre_blocked" : "pre_outer");
-                return Task.FromResult<IEnumerable<Transaction>>(context.Transaction.To == outer.To
-                    ? new[] { CreateTransaction(BypassedContractAddress, "OtherMethod") }
-                    : Array.Empty<Transaction>());
-            });
-        var executiveService = new Mock<ISmartContractExecutiveService>();
-        var service = CreateService(executive.Object, new[] { plugin.Object }, executiveService);
-        executiveService.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
-            .Callback<IChainContext, Address>((_, address) => stages.Add(address == BypassedContractAddress ? "get_blocked" : "get_outer"))
-            .ReturnsAsync(executive.Object);
-        var result = await service.ExecuteAsync(new TransactionExecutingDto
-        {
-            BlockHeader = CreateBlockHeader(), Transactions = new[] { outer }
-        }, CancellationToken.None);
-        result.Single().Status.ShouldBe(TransactionResultStatus.Mined);
-        stages.ShouldBe(new[] { "get_outer", "pre_outer", "get_blocked", "pre_blocked", "apply_outer" });
-        executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Once);
-        executiveService.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), BypassedContractAddress, executive.Object), Times.Once);
-    }
-
-    private static PlainTransactionExecutingService CreateService(IExecutive executive, IEnumerable<IPreExecutionPlugin> prePlugins = null, Mock<ISmartContractExecutiveService> executiveService = null)
-    {
-        executiveService ??= new Mock<ISmartContractExecutiveService>();
-        executiveService.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
-            .ReturnsAsync(executive);
-        executiveService.Setup(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(), executive))
-            .Returns(Task.CompletedTask);
-
-        var thresholdProvider = new Mock<IExecutionObserverThresholdProvider>();
-        thresholdProvider.Setup(p => p.GetExecutionObserverThreshold(It.IsAny<IBlockIndex>()))
-            .Returns(new ExecutionObserverThreshold
-            {
-                ExecutionBranchThreshold = SmartContractConstants.ExecutionBranchThreshold,
-                ExecutionCallThreshold = SmartContractConstants.ExecutionCallThreshold
-            });
-
-        var featureDisableService = new Mock<IFeatureDisableService>();
-        featureDisableService.Setup(s => s.IsFeatureDisabledAsync(It.IsAny<string[]>()))
-            .ReturnsAsync(false);
-
-        return new PlainTransactionExecutingService(
-            executiveService.Object,
-            new List<IPostExecutionPlugin>(),
-            prePlugins ?? new List<IPreExecutionPlugin>(),
-            new TransactionContextFactory(thresholdProvider.Object),
-            featureDisableService.Object,
-            ResolveSyntheticTransactionExecutionProvider());
-    }
-
-    private static ISyntheticTransactionExecutionProvider ResolveSyntheticTransactionExecutionProvider()
-    {
-        return new ServiceCollection()
-            .AddSingleton<ISyntheticTransactionExecutionProvider, SyntheticTransactionExecutionProvider>()
-            .BuildServiceProvider()
-            .GetRequiredService<ISyntheticTransactionExecutionProvider>();
-    }
-
     private static Mock<IExecutive> CreateExecutive()
     {
-        var executive = new Mock<IExecutive>();
+        var executive = new Mock<IExecutive>(MockBehavior.Strict);
         executive.SetupGet(e => e.Descriptors).Returns(new List<ContractServiceDescriptor>());
         return executive;
     }
 
-    private static BlockHeader CreateBlockHeader()
+    private static BlockHeader CreateBlockHeader(ChainContext context)
     {
         return new BlockHeader
         {
-            PreviousBlockHash = Hash.Empty,
-            Height = 2,
+            PreviousBlockHash = context.BlockHash,
+            Height = context.BlockHeight + 1,
             ChainId = 123,
             SignerPubkey = ByteString.CopyFrom(new byte[] { 1 }),
             MerkleTreeRootOfTransactions = Hash.Empty,

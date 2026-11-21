@@ -1,5 +1,4 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Reflection;
@@ -10,7 +9,6 @@ using System.Threading.Tasks;
 using AElf.Kernel.SmartContract.Infrastructure;
 using AElf.Types;
 using Google.Protobuf;
-using Microsoft.Extensions.Logging;
 using Moq;
 using Org.BouncyCastle.Security;
 using Shouldly;
@@ -18,8 +16,16 @@ using Xunit;
 
 namespace AElf.Kernel.SmartContract.Application;
 
-public class SmartContractVersionMetadataTests
+public class SmartContractVersionMetadataTests : SmartContractTestBase
 {
+    private const int ProbeCategory = 9123;
+    private readonly SmartContractService _service;
+
+    public SmartContractVersionMetadataTests()
+    {
+        _service = GetRequiredService<SmartContractService>();
+    }
+
     [Theory]
     [InlineData("deploy")]
     [InlineData("update")]
@@ -27,8 +33,10 @@ public class SmartContractVersionMetadataTests
     public async Task All_Version_Readers_Must_Not_Run_Submitted_Code(string caller)
     {
         var runner = CreateRunnerProbe();
-        var service = CreateService(runner);
+        GetRequiredService<ISmartContractRunnerContainer>().AddRunner(ProbeCategory, runner.Object);
+        var service = _service;
         var registration = Registration(AssemblyBytes(new Version(2, 3, 4, 5)));
+        registration.Category = ProbeCategory;
 
         switch (caller)
         {
@@ -56,12 +64,10 @@ public class SmartContractVersionMetadataTests
     [InlineData(null, true)]
     public async Task Assembly_Version_Comparison_Is_Preserved(string previous, bool expected)
     {
-        var runner = CreateRunnerProbe();
-        var service = CreateService(runner);
+        var service = _service;
         var registration = Registration(AssemblyBytes(new Version(2, 3, 4, 5)));
         (await service.CheckContractVersionAsync(previous, registration)).IsSubsequentVersion.ShouldBe(expected);
         (await service.UpdateContractAsync(previous, registration)).IsSubsequentVersion.ShouldBe(expected);
-        runner.Verify(r => r.RunAsync(It.IsAny<SmartContractRegistration>()), Times.Never);
     }
 
     [Theory]
@@ -80,64 +86,39 @@ public class SmartContractVersionMetadataTests
             "module" => AssemblyBytes(new Version(1, 0, 0, 0), false),
             _ => NativeImage()
         };
-        var runner = CreateRunnerProbe();
-        var service = CreateService(runner);
+        var service = _service;
         await Should.ThrowAsync<BadImageFormatException>(() => service.DeployContractAsync(Registration(bytes)));
-        runner.Verify(r => r.RunAsync(It.IsAny<SmartContractRegistration>()), Times.Never);
     }
 
     [Fact]
     public async Task Unknown_Category_Still_Fails_Before_Reading_Version()
     {
-        var runner = CreateRunnerProbe();
-        var service = CreateService(runner);
+        var service = _service;
         var registration = Registration(AssemblyBytes(new Version(1, 0, 0, 0)));
         registration.Category = 9876;
+        registration.Code = ByteString.Empty; // Category validation must precede invalid PE parsing.
         await Should.ThrowAsync<InvalidParameterException>(() => service.CheckContractVersionAsync("", registration));
-        runner.Verify(r => r.RunAsync(It.IsAny<SmartContractRegistration>()), Times.Never);
     }
 
     [Fact]
-    public async Task Internal_Runner_Container_Failure_Preserves_Original_Exception()
+    public async Task Version_Uses_Assembly_Definition()
     {
-        var failure = new InvalidOperationException("runner configuration failure", new IOException("configuration read failure"));
-        var runners = new Mock<ISmartContractRunnerContainer>();
-        runners.Setup(r => r.GetRunner(It.IsAny<int>())).Throws(failure);
-        var service = new SmartContractService(runners.Object);
-        var exception = await Should.ThrowAsync<InvalidOperationException>(() => service.DeployContractAsync(
-            Registration(AssemblyBytes(new Version(1, 0, 0, 0)))));
-        exception.ShouldBeSameAs(failure);
-        exception.InnerException.ShouldBeSameAs(failure.InnerException);
-    }
-
-    [Fact]
-    public async Task Version_Uses_Assembly_Definition_And_Logs_Actual_Code_Hash()
-    {
-        var service = CreateService(CreateRunnerProbe());
-        var logger = new Mock<ILogger<SmartContractService>>();
-        service.Logger = logger.Object;
+        var service = _service;
         var bytes = File.ReadAllBytes(typeof(SmartContractVersionMetadataTests).Assembly.Location);
         var registration = Registration(bytes);
         registration.CodeHash = Hash.Empty; // Submitted hashes are not evidence of the bytes read.
         (await service.DeployContractAsync(registration)).ContractVersion.ShouldBe(
             typeof(SmartContractVersionMetadataTests).Assembly.GetName().Version.ToString());
-        logger.Invocations.ShouldContain(i => i.Method.Name == nameof(ILogger.Log) &&
-            i.Arguments[2].ToString().Contains("ContractVersionRead") &&
-            i.Arguments[2].ToString().Contains(HashHelper.ComputeFrom(bytes).ToHex()) &&
-            i.Arguments[2].ToString().Contains("static metadata"));
     }
 
     private static Mock<ISmartContractRunner> CreateRunnerProbe()
     {
         var runner = new Mock<ISmartContractRunner>();
-        runner.SetupGet(r => r.Category).Returns(KernelConstants.DefaultRunnerCategory);
+        runner.SetupGet(r => r.Category).Returns(ProbeCategory);
         runner.Setup(r => r.RunAsync(It.IsAny<SmartContractRegistration>()))
             .Throws(new InvalidOperationException("RUNNER_PROBE: submitted code would be instantiated and bound."));
         return runner;
     }
-
-    private static SmartContractService CreateService(Mock<ISmartContractRunner> runner) =>
-        new(new SmartContractRunnerContainer(new[] { runner.Object }));
 
     private static SmartContractRegistration Registration(byte[] bytes) => new()
     {

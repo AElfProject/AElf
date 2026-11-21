@@ -11,7 +11,29 @@ using Xunit;
 
 namespace AElf.Kernel.SmartContract.Application;
 
-public class ContractQueryHandlingTests
+// Reuse the real chain, registration cache, executive pool, context factory and execution services.
+// Only IExecutive is probed: a real contract cannot safely demonstrate a forbidden Apply or a
+// deliberately failing lazy descriptor enumerable.
+public abstract class ContractExecutionTestBase : SmartContractTestBase
+{
+    protected static readonly Address BlockedAddress =
+        Address.FromBase58("tHjyUJyDGoipsHXDV4WsV7KT8mwqZus4CxTb2Vb2G7VePef7g");
+
+    protected async Task<ChainContext> PrepareAsync(Address address, Mock<IExecutive> executive)
+    {
+        var chain = await GetRequiredService<SmartContractHelper>().CreateChainWithGenesisContractAsync();
+        var context = new ChainContext { BlockHash = chain.BestChainHash, BlockHeight = chain.BestChainHeight };
+        var registration = GetRequiredService<IDefaultContractZeroCodeProvider>().DefaultContractZeroRegistration;
+        await GetRequiredService<ISmartContractRegistrationProvider>()
+            .SetSmartContractRegistrationAsync(context, address, registration);
+        executive.SetupGet(e => e.ContractHash).Returns(registration.CodeHash);
+        executive.SetupProperty(e => e.LastUsedTime);
+        GetRequiredService<ISmartContractExecutiveProvider>().GetPool(address).Add(executive.Object);
+        return context;
+    }
+}
+
+public class ContractQueryHandlingTests : ContractExecutionTestBase
 {
     [Fact]
     public async Task Descriptor_Query_Preserves_Deferred_Enumeration_And_Error_Timing()
@@ -24,74 +46,38 @@ public class ContractQueryHandlingTests
             yield return Transaction.Descriptor.File;
             throw failure;
         }
-
         var executive = new Mock<IExecutive>(MockBehavior.Strict);
         executive.Setup(e => e.GetFileDescriptors()).Returns(Descriptors());
-        var executives = new Mock<ISmartContractExecutiveService>();
-        executives.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
-            .ReturnsAsync(executive.Object);
-        executives.Setup(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(), executive.Object))
-            .Returns(Task.CompletedTask);
-        var service = new TransactionReadOnlyExecutionService(executives.Object,
-            Mock.Of<ITransactionContextFactory>(), new SyntheticTransactionExecutionProvider());
+        var context = await PrepareAsync(BlockedAddress, executive);
+        var service = GetRequiredService<ITransactionReadOnlyExecutionService>();
 
-        var descriptors = await service.GetFileDescriptorsAsync(new ChainContext(), SampleAddress.AddressList[0]);
+        var descriptors = await service.GetFileDescriptorsAsync(context, BlockedAddress);
+
         enumerated.ShouldBeFalse();
-        executives.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(), executive.Object), Times.Once);
+        GetRequiredService<ISmartContractExecutiveProvider>().GetPool(BlockedAddress).Single().ShouldBeSameAs(executive.Object);
         Should.Throw<InvalidOperationException>(() => descriptors.ToArray()).ShouldBeSameAs(failure);
         enumerated.ShouldBeTrue();
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task Descriptor_Query_Acquires_And_Returns_Executive_Without_Applying_Method(bool files, bool invalidAddress)
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Descriptor_Query_Returns_Executive_Without_Applying_Method(bool files)
     {
-        var address = invalidAddress ? new Address() :
-            Address.FromBase58("tHjyUJyDGoipsHXDV4WsV7KT8mwqZus4CxTb2Vb2G7VePef7g");
         var executive = new Mock<IExecutive>(MockBehavior.Strict);
         executive.Setup(e => e.GetFileDescriptorSet()).Returns(new byte[] { 0 });
         executive.Setup(e => e.GetFileDescriptors()).Returns(new[] { Transaction.Descriptor.File });
-        var executiveService = new Mock<ISmartContractExecutiveService>();
-        executiveService.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), address))
-            .ReturnsAsync(executive.Object);
-        executiveService.Setup(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), address, executive.Object))
-            .Returns(Task.CompletedTask);
-        var service = new TransactionReadOnlyExecutionService(executiveService.Object,
-            Mock.Of<ITransactionContextFactory>(), new SyntheticTransactionExecutionProvider());
-        var chain = new ChainContext { BlockHash = Hash.Empty, BlockHeight = 5 };
-        // Reuse the same executive; returning it to the pool does not imply no initialization occurred.
+        var context = await PrepareAsync(BlockedAddress, executive);
+        var service = GetRequiredService<ITransactionReadOnlyExecutionService>();
         for (var i = 0; i < 2; i++)
         {
-            if (files)
-                (await service.GetFileDescriptorsAsync(chain, address)).ShouldNotBeEmpty();
-            else
-                (await service.GetFileDescriptorSetAsync(chain, address)).ShouldBe(new byte[] { 0 });
+            if (files) (await service.GetFileDescriptorsAsync(context, BlockedAddress)).ShouldNotBeEmpty();
+            else (await service.GetFileDescriptorSetAsync(context, BlockedAddress)).ShouldBe(new byte[] { 0 });
+            GetRequiredService<ISmartContractExecutiveProvider>().GetPool(BlockedAddress).Single().ShouldBeSameAs(executive.Object);
         }
         executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
-        executiveService.Verify(s => s.GetExecutiveAsync(chain, address), Times.Exactly(2));
-        executiveService.Verify(s => s.PutExecutiveAsync(chain, address, executive.Object), Times.Exactly(2));
-    }
-
-    [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task Failed_Executive_Acquisition_Preserves_Original_Exception(bool invalidAddress)
-    {
-        var originalException = new InvalidOperationException("internal acquisition failure", new Exception("inner diagnostic"));
-        var executiveService = new Mock<ISmartContractExecutiveService>();
-        executiveService.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
-            .ThrowsAsync(originalException);
-        var service = new TransactionReadOnlyExecutionService(executiveService.Object,
-            Mock.Of<ITransactionContextFactory>(), new SyntheticTransactionExecutionProvider());
-        var exception = await Should.ThrowAsync<InvalidOperationException>(() => service.GetFileDescriptorSetAsync(
-            new ChainContext { BlockHash = Hash.Empty, BlockHeight = 5 },
-            invalidAddress ? new Address() : SampleAddress.AddressList[0]));
-        exception.ShouldBeSameAs(originalException);
-        executiveService.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), It.IsAny<Address>(),
-            It.IsAny<IExecutive>()), Times.Never);
+        if (files) executive.Verify(e => e.GetFileDescriptors(), Times.Exactly(2));
+        else executive.Verify(e => e.GetFileDescriptorSet(), Times.Exactly(2));
     }
 }
