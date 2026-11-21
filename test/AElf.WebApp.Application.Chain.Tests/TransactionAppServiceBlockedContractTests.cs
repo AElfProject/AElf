@@ -7,6 +7,7 @@ using AElf.Cryptography;
 using AElf.Cryptography.ECDSA;
 using AElf.Kernel;
 using AElf.Kernel.Blockchain.Application;
+using AElf.Kernel.FeatureDisable.Core;
 using AElf.Kernel.SmartContract;
 using AElf.Kernel.SmartContract.Application;
 using AElf.Kernel.SmartContract.Infrastructure;
@@ -17,7 +18,6 @@ using AElf.WebApp.Application.Chain.Infrastructure;
 using Google.Protobuf;
 using Google.Protobuf.Reflection;
 using Google.Protobuf.WellKnownTypes;
-using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 using Moq;
 using Shouldly;
@@ -39,7 +39,6 @@ public class TransactionAppServiceBlockedContractTests
     private readonly Mock<IPlainTransactionExecutingService> _executor = new();
     private readonly Mock<ITransactionResultStatusCacheProvider> _cache = new();
     private readonly Mock<ILocalEventBus> _events = new();
-    private readonly Mock<ILogger<TransactionAppService>> _logger = new();
     private readonly TransactionAppService _service;
 
     public TransactionAppServiceBlockedContractTests()
@@ -61,15 +60,16 @@ public class TransactionAppServiceBlockedContractTests
         _service = CreateService(_readOnly.Object);
     }
 
-    private TransactionAppService CreateService(ITransactionReadOnlyExecutionService readOnly)
+    private TransactionAppService CreateService(ITransactionReadOnlyExecutionService readOnly,
+        IPlainTransactionExecutingService executor = null)
     {
         var options = new Mock<IOptionsMonitor<WebAppOptions>>();
         options.SetupGet(o => o.CurrentValue).Returns(new WebAppOptions());
         var multiOptions = new Mock<IOptionsSnapshot<MultiTransactionOptions>>();
         multiOptions.SetupGet(o => o.Value).Returns(_gatewayOptions);
         return new TransactionAppService(readOnly, _blockchain.Object,
-            Mock.Of<IObjectMapper<ChainApplicationWebAppAElfModule>>(), _cache.Object, _executor.Object,
-            options.Object, multiOptions.Object) { Logger = _logger.Object, LocalEventBus = _events.Object };
+            Mock.Of<IObjectMapper<ChainApplicationWebAppAElfModule>>(), _cache.Object, executor ?? _executor.Object,
+            options.Object, multiOptions.Object) { LocalEventBus = _events.Object };
     }
 
     private static TransactionReadOnlyExecutionService ActualReadOnly(Mock<ISmartContractExecutiveService> executives)
@@ -107,7 +107,6 @@ public class TransactionAppServiceBlockedContractTests
         _executor.Invocations.ShouldBeEmpty();
         _cache.Invocations.ShouldBeEmpty();
         _events.Invocations.ShouldBeEmpty();
-        RejectionLogs().ShouldBeEmpty();
     }
 
     [Fact]
@@ -134,63 +133,108 @@ public class TransactionAppServiceBlockedContractTests
     }
 
     [Theory]
-    [InlineData("executeRawTransaction", "Get")]
-    [InlineData("executeRawTransaction", "OtherMethod")]
-    [InlineData("executeRawTransaction", "MissingMethod")]
-    [InlineData("calculateTransactionFee", "Get")]
-    [InlineData("calculateTransactionFee", "OtherMethod")]
-    [InlineData("calculateTransactionFee", "MissingMethod")]
-    public async Task Raw_And_Fee_Reject_All_Methods_Before_Their_Additional_Paths(string endpoint, string method)
+    [InlineData("GetContractInfo", false)]
+    [InlineData("GetContractInfo", true)]
+    [InlineData("MissingMethod", false)]
+    public async Task Raw_Uses_Synthetic_Response_Then_Original_Descriptor_Decoding_Or_Fallback(string method, bool unknownFields)
     {
-        for (var caller = 0; caller < 2; caller++)
+        var target = unknownFields
+            ? Address.Parser.ParseFrom(Google.Protobuf.MessageExtensions.ToByteArray(BlockedAddress)
+                .Concat(new byte[] { 0x10, 0x01 }).ToArray())
+            : BlockedAddress;
+        target.Value.ShouldBe(BlockedAddress.Value);
+        if (unknownFields) target.Equals(BlockedAddress).ShouldBeFalse();
+        var executive = new Mock<IExecutive>(MockBehavior.Strict);
+        executive.Setup(e => e.GetFileDescriptors()).Returns(new[] { AElf.Standards.ACS0.Acs0Reflection.Descriptor });
+        var executives = new Mock<ISmartContractExecutiveService>(MockBehavior.Strict);
+        executives.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), target)).ReturnsAsync(executive.Object);
+        executives.Setup(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), target, executive.Object)).Returns(Task.CompletedTask);
+        var service = CreateService(ActualReadOnly(executives));
+        var transaction = CreateSignedTransaction(target, method);
+
+        var result = await service.ExecuteRawTransactionAsync(new ExecuteRawTransactionDto
         {
-            var transaction = CreateSignedTransaction(BlockedAddress, method);
-            var exception = await Should.ThrowAsync<UserFriendlyException>(() => Invoke(endpoint, transaction));
-            exception.Code.ShouldBe(Error.InvalidTransaction.ToString());
-        }
-        _readOnly.Invocations.ShouldBeEmpty();
+            RawTransaction = transaction.ToByteArray().ToHex(), Signature = transaction.Signature.ToByteArray().ToHex()
+        });
+
+        result.ShouldBe(method == "MissingMethod" ? string.Empty :
+            JsonFormatter.ToDiagnosticString(new AElf.Standards.ACS0.ContractInfo()));
+        executives.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), target), Times.Once);
+        executives.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), target, executive.Object), Times.Once);
+        executive.Verify(e => e.GetFileDescriptors(), Times.Once);
+        executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         _executor.Invocations.ShouldBeEmpty();
         _cache.Invocations.ShouldBeEmpty();
         _events.Invocations.ShouldBeEmpty();
-        RejectionLogs().Count.ShouldBe(2);
-        _logger.Invocations.ShouldNotContain(i => i.Method.Name == nameof(ILogger.BeginScope));
-        foreach (var entry in RejectionLogs())
-        {
-            entry["ContractAddress"].ShouldBe(BlockedAddress.ToBase58());
-        }
     }
 
     [Theory]
-    [InlineData("executeRawTransaction")]
-    [InlineData("calculateTransactionFee")]
-    public async Task Address_Unknown_Fields_Cannot_Bypass_The_Same_Contract_Value(string endpoint)
+    [InlineData("Get", false)]
+    [InlineData("OtherMethod", false)]
+    [InlineData("MissingMethod", false)]
+    [InlineData("OtherMethod", true)]
+    public async Task Fee_Uses_Real_Plain_Executor_And_Skips_Target_Method(string method, bool unknownFields)
     {
-        var variant = Address.Parser.ParseFrom(Google.Protobuf.MessageExtensions.ToByteArray(BlockedAddress)
-            .Concat(new byte[] { 0x10, 0x01 }).ToArray());
-        variant.Value.ShouldBe(BlockedAddress.Value);
-        variant.ToBase58().ShouldBe(BlockedAddress.ToBase58());
-        variant.Equals(BlockedAddress).ShouldBeFalse();
-        var exception = await Should.ThrowAsync<UserFriendlyException>(() =>
-            Invoke(endpoint, CreateSignedTransaction(variant, "OtherMethod")));
-        exception.Code.ShouldBe(Error.InvalidTransaction.ToString());
+        var target = unknownFields
+            ? Address.Parser.ParseFrom(Google.Protobuf.MessageExtensions.ToByteArray(BlockedAddress)
+                .Concat(new byte[] { 0x10, 0x01 }).ToArray())
+            : BlockedAddress;
+        target.Value.ShouldBe(BlockedAddress.Value);
+        if (unknownFields) target.Equals(BlockedAddress).ShouldBeFalse();
+        var executive = new Mock<IExecutive>(MockBehavior.Strict);
+        var executives = new Mock<ISmartContractExecutiveService>(MockBehavior.Strict);
+        executives.Setup(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), target)).ReturnsAsync(executive.Object);
+        executives.Setup(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), target, executive.Object)).Returns(Task.CompletedTask);
+        var thresholds = new Mock<IExecutionObserverThresholdProvider>();
+        thresholds.Setup(s => s.GetExecutionObserverThreshold(It.IsAny<IBlockIndex>()))
+            .Returns(new ExecutionObserverThreshold());
+        var plain = new PlainTransactionExecutingService(executives.Object, Array.Empty<IPostExecutionPlugin>(),
+            Array.Empty<IPreExecutionPlugin>(), new TransactionContextFactory(thresholds.Object),
+            new DefaultFeatureDisableService(), new SyntheticTransactionExecutionProvider());
+        var service = CreateService(_readOnly.Object, plain);
+        var transaction = CreateSignedTransaction(target, method);
+
+        var result = await service.CalculateTransactionFeeAsync(new CalculateTransactionFeeInput
+            { RawTransaction = transaction.ToByteArray().ToHex() });
+
+        result.Success.ShouldBeTrue();
+        result.Error.ShouldBeNull();
+        executives.Verify(s => s.GetExecutiveAsync(It.IsAny<IChainContext>(), target), Times.Once);
+        executives.Verify(s => s.PutExecutiveAsync(It.IsAny<IChainContext>(), target, executive.Object), Times.Once);
+        executive.Verify(e => e.ApplyAsync(It.IsAny<ITransactionContext>()), Times.Never);
         _readOnly.Invocations.ShouldBeEmpty();
-        _executor.Invocations.ShouldBeEmpty();
-        RejectionLogs().Single()["ContractAddress"].ShouldBe(BlockedAddress.ToBase58());
+        _cache.Invocations.ShouldBeEmpty();
+        _events.Invocations.ShouldBeEmpty();
     }
 
-    [Fact]
-    public async Task Rejection_Log_Omits_Method_And_Parameters()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Fee_Preserves_Executor_Failure_And_Exception_Handling(bool throws)
     {
-        var method = "Get\r\n" + new string('x', 200);
-        const string parameters = "private-parameter-sentinel";
-        await Should.ThrowAsync<UserFriendlyException>(() => Invoke("calculateTransactionFee",
-            CreateSignedTransaction(BlockedAddress, method, ByteString.CopyFromUtf8(parameters))));
-        var log = RejectionLogs().Single();
-        log.ContainsKey("Method").ShouldBeFalse();
-        log.Values.ShouldNotContain(v => v != null && v.ToString().Contains(method));
-        log.Values.ShouldNotContain(v => v != null && v.ToString().Contains(parameters));
-        _executor.Invocations.ShouldBeEmpty();
-        _readOnly.Invocations.ShouldBeEmpty();
+        const string error = "estimation failed";
+        var setup = _executor.Setup(s => s.ExecuteAsync(It.IsAny<TransactionExecutingDto>(), It.IsAny<CancellationToken>()));
+        if (throws) setup.ThrowsAsync(new InvalidOperationException(error + "\nextra diagnostic"));
+        else setup.ReturnsAsync(new List<ExecutionReturnSet>
+        {
+            new() { Status = TransactionResultStatus.Failed, TransactionResult = new TransactionResult { Error = error } }
+        });
+        var transaction = CreateSignedTransaction(BlockedAddress, "Get");
+        var input = new CalculateTransactionFeeInput { RawTransaction = transaction.ToByteArray().ToHex() };
+
+        if (throws)
+        {
+            var exception = await Should.ThrowAsync<UserFriendlyException>(() => _service.CalculateTransactionFeeAsync(input));
+            exception.Code.ShouldBe(Error.InvalidTransaction.ToString());
+            exception.Details.ShouldBe(error);
+        }
+        else
+        {
+            var result = await _service.CalculateTransactionFeeAsync(input);
+            result.Success.ShouldBeFalse();
+            result.Error.ShouldBe(error);
+        }
+        _executor.Verify(s => s.ExecuteAsync(It.IsAny<TransactionExecutingDto>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Theory]
@@ -204,16 +248,15 @@ public class TransactionAppServiceBlockedContractTests
             _executor.Verify(s => s.ExecuteAsync(It.IsAny<TransactionExecutingDto>(), It.IsAny<CancellationToken>()), Times.Once);
         else
             _readOnly.Verify(s => s.ExecuteAsync(It.IsAny<IChainContext>(), It.IsAny<Transaction>(), It.IsAny<Timestamp>()), Times.Once);
-        RejectionLogs().ShouldBeEmpty();
     }
 
     [Theory]
     [InlineData("executeTransaction")]
     [InlineData("executeRawTransaction")]
     [InlineData("calculateTransactionFee")]
-    public async Task Invalid_Encoding_Is_Not_Reported_As_Address_Rejection(string endpoint)
+    public async Task Invalid_Encoding_Preserves_Original_Error(string endpoint)
     {
-        await Should.ThrowAsync<UserFriendlyException>(async () =>
+        var error = await Should.ThrowAsync<UserFriendlyException>(async () =>
         {
             switch (endpoint)
             {
@@ -222,7 +265,7 @@ public class TransactionAppServiceBlockedContractTests
                 default: await _service.CalculateTransactionFeeAsync(new CalculateTransactionFeeInput { RawTransaction = "not hex" }); break;
             }
         });
-        RejectionLogs().ShouldBeEmpty();
+        error.Code.ShouldBe(Error.InvalidParams.ToString());
         _readOnly.Invocations.ShouldBeEmpty();
         _executor.Invocations.ShouldBeEmpty();
     }
@@ -232,7 +275,7 @@ public class TransactionAppServiceBlockedContractTests
     [InlineData("sendRawTransaction")]
     [InlineData("sendTransactions")]
     [InlineData("sendMultiTransaction")]
-    public async Task Submission_Rejects_Target_Before_Its_Descriptor_And_Publishes_Nothing(string endpoint)
+    public async Task Submission_Uses_Descriptor_Validation_And_Failed_Batch_Publishes_Nothing(string endpoint)
     {
         var key = CryptoHelper.GenerateKeyPair();
         var tx = CreateSignedTransaction(BlockedAddress, "MissingMethod", key: key);
@@ -250,14 +293,13 @@ public class TransactionAppServiceBlockedContractTests
                 default: await _service.SendMultiTransactionAsync(CreateMulti(normal, tx, 123)); break;
             }
         });
-        error.Code.ShouldBe(Error.InvalidTransaction.ToString());
-        _readOnly.Verify(s => s.GetFileDescriptorsAsync(It.IsAny<IChainContext>(), BlockedAddress), Times.Never);
+        error.Code.ShouldBe(Error.NoMatchMethodInContractAddress.ToString());
+        _readOnly.Verify(s => s.GetFileDescriptorsAsync(It.IsAny<IChainContext>(), BlockedAddress), Times.Once);
         _readOnly.Verify(s => s.GetFileDescriptorsAsync(It.IsAny<IChainContext>(), normal.To),
             endpoint == "sendTransactions" || endpoint == "sendMultiTransaction" ? Times.Once() : Times.Never());
         _executor.Invocations.ShouldBeEmpty();
         _cache.Invocations.ShouldBeEmpty();
         _events.Invocations.ShouldBeEmpty();
-        RejectionLogs().Count.ShouldBe(1);
     }
 
     [Theory]
@@ -279,21 +321,19 @@ public class TransactionAppServiceBlockedContractTests
         var error = await Should.ThrowAsync<UserFriendlyException>(() => _service.SendTransactionsAsync(
             new SendTransactionsInput { RawTransactions = raw + "," + blocked.ToByteArray().ToHex() }));
         error.Code.ShouldBe(expectedError.ToString());
-        RejectionLogs().ShouldBeEmpty();
         _readOnly.Verify(s => s.GetFileDescriptorsAsync(It.IsAny<IChainContext>(), BlockedAddress), Times.Never);
         _cache.Invocations.ShouldBeEmpty();
         _events.Invocations.ShouldBeEmpty();
     }
 
     [Fact]
-    public async Task Blocked_First_Transaction_Stops_Before_Later_Malformed_Entry()
+    public async Task Missing_Method_Precedes_Later_Malformed_Entry()
     {
         var blocked = CreateSignedTransaction(BlockedAddress, "Get");
         var error = await Should.ThrowAsync<UserFriendlyException>(() => _service.SendTransactionsAsync(
             new SendTransactionsInput { RawTransactions = blocked.ToByteArray().ToHex() + ",not hex" }));
-        error.Code.ShouldBe(Error.InvalidTransaction.ToString());
-        RejectionLogs().Count.ShouldBe(1);
-        _readOnly.Invocations.ShouldBeEmpty();
+        error.Code.ShouldBe(Error.NoMatchMethodInContractAddress.ToString());
+        _readOnly.Verify(s => s.GetFileDescriptorsAsync(It.IsAny<IChainContext>(), BlockedAddress), Times.Once);
         _cache.Invocations.ShouldBeEmpty();
         _events.Invocations.ShouldBeEmpty();
     }
@@ -315,23 +355,27 @@ public class TransactionAppServiceBlockedContractTests
 
         error.Code.ShouldBe(Error.InvalidGatewaySignature.ToString());
         executives.Invocations.ShouldBeEmpty(); // The gateway-contract branch uses the real ReadOnly/provider skip.
-        RejectionLogs().ShouldBeEmpty();
         _cache.Invocations.ShouldBeEmpty();
         _events.Invocations.ShouldBeEmpty();
     }
 
     [Theory]
-    [InlineData("sendTransaction")]
-    [InlineData("sendRawTransaction")]
-    [InlineData("sendTransactions")]
-    [InlineData("sendMultiTransaction")]
-    public async Task Normal_Submission_Still_Loads_Descriptors_And_Publishes(string endpoint)
+    [InlineData("sendTransaction", false)]
+    [InlineData("sendRawTransaction", false)]
+    [InlineData("sendTransactions", false)]
+    [InlineData("sendMultiTransaction", false)]
+    [InlineData("sendTransaction", true)]
+    [InlineData("sendRawTransaction", true)]
+    [InlineData("sendTransactions", true)]
+    [InlineData("sendMultiTransaction", true)]
+    public async Task Valid_Submission_Loads_Descriptors_And_Publishes_Regardless_Of_Target(string endpoint, bool blocked)
     {
         _readOnly.Setup(s => s.GetFileDescriptorsAsync(It.IsAny<IChainContext>(), It.IsAny<Address>()))
             .ReturnsAsync(new[] { AElf.Standards.ACS0.Acs0Reflection.Descriptor });
         _events.Setup(s => s.PublishAsync(It.IsAny<TransactionsReceivedEvent>(), It.IsAny<bool>()))
             .Returns(Task.CompletedTask);
-        var tx = CreateSignedTransaction(SampleAddress.AddressList[1], "GetContractInfo", SampleAddress.AddressList[2].ToByteString());
+        var tx = CreateSignedTransaction(blocked ? BlockedAddress : SampleAddress.AddressList[1],
+            "GetContractInfo", SampleAddress.AddressList[2].ToByteString());
         switch (endpoint)
         {
             case "sendTransaction": await _service.SendTransactionAsync(new SendTransactionInput { RawTransaction = tx.ToByteArray().ToHex() }); break;
@@ -344,7 +388,6 @@ public class TransactionAppServiceBlockedContractTests
         _cache.Verify(s => s.AddTransactionResultStatus(It.IsAny<Hash>()), Times.Exactly(count));
         _events.Verify(s => s.PublishAsync(It.Is<TransactionsReceivedEvent>(e => e.Transactions.Count() == count), It.IsAny<bool>()), Times.Once);
         _readOnly.Verify(s => s.GetFileDescriptorsAsync(It.IsAny<IChainContext>(), tx.To), Times.Exactly(count));
-        RejectionLogs().ShouldBeEmpty();
     }
 
     [Fact]
@@ -361,7 +404,6 @@ public class TransactionAppServiceBlockedContractTests
         _events.Verify(s => s.PublishAsync(It.Is<TransactionsReceivedEvent>(e =>
             e.Transactions.Count() == 1 && e.Transactions.Single().To == local.To), It.IsAny<bool>()), Times.Once);
         _readOnly.Verify(s => s.GetFileDescriptorsAsync(It.IsAny<IChainContext>(), BlockedAddress), Times.Never);
-        RejectionLogs().ShouldBeEmpty();
     }
 
     private static SendMultiTransactionInput CreateMulti(Transaction local, Transaction other, int otherChainId)
@@ -396,11 +438,4 @@ public class TransactionAppServiceBlockedContractTests
         tx.Signature = ByteString.CopyFrom(CryptoHelper.SignWithPrivateKey(key.PrivateKey, tx.GetHash().ToByteArray()));
         return tx;
     }
-
-    private List<Dictionary<string, object>> RejectionLogs() => _logger.Invocations
-        .Where(i => i.Method.Name == nameof(ILogger.Log) && (LogLevel)i.Arguments[0] == LogLevel.Warning)
-        .Select(i => i.Arguments[2])
-        .OfType<IEnumerable<KeyValuePair<string, object>>>()
-        .Where(s => s.Any(p => p.Key == "ContractAddress"))
-        .Select(s => s.ToDictionary(p => p.Key, p => p.Value)).ToList();
 }

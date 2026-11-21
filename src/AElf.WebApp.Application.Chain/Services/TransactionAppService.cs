@@ -135,8 +135,6 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
             throw new UserFriendlyException(Error.Message[Error.InvalidSignature],
                 Error.InvalidSignature.ToString());
 
-        RejectBlockedTransaction(transaction);
-
         try
         {
             var response = await CallReadOnlyAsync(transaction);
@@ -330,8 +328,6 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
                 Error.InvalidParams.ToString());
         }
 
-        RejectBlockedTransaction(transaction);
-
         try
         {
             var result = await EstimateTransactionFee(transaction);
@@ -420,8 +416,6 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
                 throw new UserFriendlyException(Error.Message[Error.InvalidTransaction],
                     Error.InvalidTransaction.ToString());
 
-            RejectBlockedTransaction(transaction);
-
             var contractMethodDescriptor =
                 await GetContractMethodDescriptorAsync(transaction.To, transaction.MethodName);
             if (contractMethodDescriptor == null)
@@ -450,15 +444,6 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         });
 
         return txIds;
-    }
-
-    private void RejectBlockedTransaction(Transaction transaction)
-    {
-        if (!SyntheticTransactionExecutionProvider.IsBlockedContract(transaction?.To))
-            return;
-
-        Logger.LogWarning("RpcRequestRejected: blocked contract. ContractAddress={ContractAddress}", transaction.To.ToBase58());
-        throw new UserFriendlyException(Error.Message[Error.InvalidTransaction], Error.InvalidTransaction.ToString());
     }
 
     private async Task<MethodDescriptor> GetContractMethodDescriptorAsync(Address contractAddress,
