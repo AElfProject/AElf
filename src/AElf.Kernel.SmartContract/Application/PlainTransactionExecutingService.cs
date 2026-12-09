@@ -179,8 +179,8 @@ public class PlainTransactionExecutingService : IPlainTransactionExecutingServic
             #endregion
 
             if (_syntheticTransactionExecutionProvider.TryApply(singleTxExecutingDto.Transaction, trace))
-                Logger.LogDebug("Transaction {TransactionId} to contract {ContractAddress} was synthetically mined.",
-                    trace.TransactionId, singleTxExecutingDto.Transaction.To);
+                Logger.LogInformation("Transaction {TransactionId} to contract {ContractAddress} was synthetically mined.",
+                    trace.TransactionId.ToHex(), singleTxExecutingDto.Transaction.To.ToBase58());
             else
                 await executive.ApplyAsync(txContext);
 

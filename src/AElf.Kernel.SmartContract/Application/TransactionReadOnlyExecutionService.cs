@@ -33,8 +33,8 @@ public class TransactionReadOnlyExecutionService : ITransactionReadOnlyExecution
         var transactionContext = _transactionContextFactory.Create(transaction, chainContext, currentBlockTime);
         if (_syntheticTransactionExecutionProvider.TryApply(transaction, transactionContext.Trace))
         {
-            Logger.LogDebug("Read-only transaction {TransactionId} to contract {ContractAddress} was synthetically executed.",
-                transactionContext.Trace.TransactionId, transaction.To);
+            Logger.LogInformation("Read-only transaction {TransactionId} to contract {ContractAddress} was synthetically executed.",
+                transactionContext.Trace.TransactionId.ToHex(), transaction.To.ToBase58());
             return transactionContext.Trace;
         }
         var executive = await _smartContractExecutiveService.GetExecutiveAsync(

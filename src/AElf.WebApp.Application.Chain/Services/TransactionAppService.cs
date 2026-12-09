@@ -254,7 +254,7 @@ public class TransactionAppService : AElfAppService, ITransactionAppService
         }
 
         CryptoHelper.RecoverPublicKey(multiTransaction.Signature.ToByteArray(), multiTransaction.GetHash().ToByteArray(), out var pubkey);
-        
+
         if (!await IsGatewayAddress(Address.FromPublicKey(pubkey)))
         {
             throw new UserFriendlyException(Error.Message[Error.InvalidGatewaySignature],
